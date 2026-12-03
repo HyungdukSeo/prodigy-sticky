@@ -12,8 +12,9 @@
    - BLE 키보드가 없을 때도 모든 입력을 처리할 수 있는 **온스크린 터치 키보드(OSK)** 내장.
 3. **Tailscale 하이브리드 VPN (`MicroLink`)**
    - ESP32-S3 온디바이스에서 `ts2021` + WireGuard + STUN/DISCO + DERP 릴레이로 Tailnet(`100.x.y.z`) 직접 접속.
+   - **Wi-Fi 연결 시 자동 접속** 기본 활성화(`tailscaleAutoConnect`, 재연결·오류 복구 포함, 수동 중지 시 유지).
    - **Auth Key (`tskey-auth-...`)** 또는 **무키 인터랙티브 로그인(QR 코드 화면 표시 → 스마트폰 승인)** 모두 지원.
-   - Tailnet 피어 목록 조회, 원탭 SSH 연결, 및 **클라이언트 Exit Node 지정/해제** (`Set Exit` / `Clr Exit` 또는 BLE 키보드 `X`, 선택 시 Terminal·Browser 외부 트래픽이 WireGuard `wg0`를 통해 지정된 Exit Node로 라우팅되며 재부팅 후에도 자동 유지).
+   - Tailnet 피어 목록 조회, 원탭 SSH 연결, 및 **클라이언트 Exit Node 지정/해제** (`Set Exit` / `Clr Exit` 또는 BLE 키보드 `X`, 선택 시 외부 트래픽이 WireGuard를 통해 지정된 Exit Node로 라우팅되며 재부팅 후에도 자동 유지).
 4. **PePe AI Chat 네이티브 클라이언트 + 실시간 버스 도착 앱 (`Bus`)**
    - **PePe AI Chat 네이티브 앱**: 별도 서버 없이 `http://<Tailscale-IP>:17810/?k=...` 서버에 직접 연결(`/events` 실시간 SSE 스트리밍 + `/api/cmd` 메시지 전송·중지·도구/계획 승인·대화방 전환, 한글 UTF-8 줄바꿈 및 2벌식 입력 지원).
    - **Bus (가장 가까운 버스 정류장 도착 정보)**: 위치 기반 주변 정류장 자동 탐색(서울 OpenAPI / `m.bus.go.kr` 폴백) + 정류장명(한글)/ARS-ID 검색 + 실시간 도착 예정(45초 자동 갱신).
@@ -24,7 +25,8 @@
    - **공식 Sticky 제스처**: 상단 상태바 아래로 스와이프 → **Quick Settings** 오버레이(자이로/회전/다크모드/Tailscale/화면정리/슬립), 하단 엣지 위로 스와이프·상단바 탭·`UP+DOWN` 동시 누름 → **홈 이동**, 좌/우 스와이프 → 앱 전환·뒤로가기, 상/하 스와이프 → 페이지 스크롤.
    - **Notes (메모장)**: microSD `/prodigy/notes/*.txt` 저장, 체크리스트(`[ ]`/`[x]` 터치 토글), OSK·BLE 키보드 한글 2벌식(`Ctrl+Space` 한/영 전환) 입력 지원.
    - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전 + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
-7. **16 GB microSD Sideload (SD-OTA 런처 + 대용량 리소스 오프로드)**
+7. **16 GB microSD Sideload & 내장 게임 (`SD Apps`)**
+   - **내장 9×9 스도쿠 (1–9)**: `SD Apps` 최상단에서 바로 실행. 유일해 보장 랜덤 퍼즐 생성(`Easy`/`Medium`/`Hard`), 메모(Pencil) 모드, 힌트, 충돌 표시, 세로/가로 반응형 UI, 터치·BLE 키보드 지원 및 `/prodigy/sudoku.json` 자동 저장·이어하기.
    - 32 MB 내장 플래시를 `ota_0` (8 MB Prodigy OS) + `ota_1` (8 MB SD 사이드로드 슬롯) + `spiffs` (15.8 MB LittleFS 폴백)으로 분할.
    - microSD `/apps/*.bin`에 다른 ESP32-S3 펌웨어(예: `sticky-micronotes.bin`, `sticky-os.bin`)를 넣어두면 기기에서 선택해 `ota_1`으로 즉시 사이드로드 전환 실행.
    - **안전 복귀**: 부팅 시 물리 버튼 **`UP + DOWN`**을 누르고 있으면 언제든 `ota_0`(Prodigy Sticky OS)로 복귀.

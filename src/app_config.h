@@ -24,7 +24,8 @@ enum class AppScreen : uint8_t {
   NOTES_LIST,
   NOTES_EDIT,
   BUS_ARRIVAL,
-  BUS_STOPS
+  BUS_STOPS,
+  SUDOKU
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
@@ -79,7 +80,7 @@ struct ProdigyConfig {
   char tailscaleAuthKey[128] = "";
   char tailscaleHostname[32] = "prodigy-sticky";
   char tailscaleExitNode[24] = "";  // Selected exit node VPN IP (e.g. "100.x.y.z", empty = off)
-  bool tailscaleAutoConnect = false;
+  bool tailscaleAutoConnect = true;
 
   // Browser & Companion Bridge (for Web AI Chat / JS SPA)
   char companionUrl[160] = "http://100.64.0.1:8765";

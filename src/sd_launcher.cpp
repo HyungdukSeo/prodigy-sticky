@@ -1,4 +1,5 @@
 #include "sd_launcher.h"
+#include "sudoku_app.h"
 #include "ui_core.h"
 #include "storage_mgr.h"
 
@@ -186,6 +187,18 @@ static void flashAndBootApp(GfxRenderer& r, HalGPIO& gpio, int idx) {
   esp_restart();
 }
 
+static constexpr int BUILTIN_APP_COUNT = 1;  // 0: Built-in Sudoku 9x9
+
+static void launchSelectedSdApp(GfxRenderer& r, HalGPIO& gpio) {
+  if (sdAppSel == 0) {
+    gScreen = AppScreen::SUDOKU;
+    sudokuOnEnter();
+    gScreenDirty = true;
+    return;
+  }
+  flashAndBootApp(r, gpio, sdAppSel - BUILTIN_APP_COUNT);
+}
+
 void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
   if (!listScanned) sdLauncherRefreshList();
 
@@ -195,7 +208,7 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   r.clearScreen();
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
-  uiDrawStatusBar(r, gpio, "SD Sideload Apps (16GB)");
+  uiDrawStatusBar(r, gpio, "SD Apps & Games");
 
   const esp_partition_t* running = esp_ota_get_running_partition();
   char info[96];
@@ -205,35 +218,50 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
   uiLine(r, 6, STATUS_BAR_H + 30, sw - 6, STATUS_BAR_H + 30, tc);
 
   const int listTop = STATUS_BAR_H + 36;
-  const int lineH = 38;
+  const int lineH = 42;
   int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
 
-  if (sdApps.empty()) {
-    uiText(r, FONT_UI, 14, listTop + 16, "No .bin apps found in /apps/", sw - 28, tc, EpdFontFamily::BOLD);
-    uiText(r, FONT_SMALL, 14, listTop + 44, "Copy ESP32-S3 firmware .bin to /apps/ on microSD.", sw - 28, tc);
-    uiText(r, FONT_SMALL, 14, listTop + 66, "Hold UP+DOWN on boot to return to Prodigy OS.", sw - 28, tc);
-  } else {
-    int startIdx = (sdAppSel >= maxVis) ? (sdAppSel - maxVis + 1) : 0;
-    for (int i = 0; i < maxVis && (startIdx + i) < (int)sdApps.size(); i++) {
-      int idx = startIdx + i;
-      int y = listTop + i * lineH;
-      bool sel = (idx == sdAppSel);
-      const auto& a = sdApps[idx];
-      if (sel) uiFillRect(r, 6, y, sw - 12, lineH - 2, tc);
-      else r.drawRect(6, y, sw - 12, lineH - 2, tc);
+  int totalItems = BUILTIN_APP_COUNT + (int)sdApps.size();
+  if (sdAppSel >= totalItems) sdAppSel = 0;
 
+  int startIdx = (sdAppSel >= maxVis) ? (sdAppSel - maxVis + 1) : 0;
+  int drawnRows = 0;
+  for (int i = 0; i < maxVis && (startIdx + i) < totalItems; i++) {
+    int idx = startIdx + i;
+    int y = listTop + i * lineH;
+    bool sel = (idx == sdAppSel);
+    if (sel) uiFillRect(r, 6, y, sw - 12, lineH - 2, tc);
+    else r.drawRect(6, y, sw - 12, lineH - 2, tc);
+
+    if (idx == 0) {
+      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2),
+             "[Game] Sudoku 9x9 (1-9)", sw - 118, sel ? !tc : tc, EpdFontFamily::BOLD);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2),
+                  "Built-in", sel ? !tc : tc, EpdFontFamily::REGULAR, 96);
+    } else {
+      const auto& a = sdApps[idx - BUILTIN_APP_COUNT];
       char label[80];
       snprintf(label, sizeof(label), "%s%s", a.validHeader ? "" : "[!] ", a.filename.c_str());
       uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 108, sel ? !tc : tc);
 
       char sz[24];
       snprintf(sz, sizeof(sz), "%.1f KB", a.sizeBytes / 1024.0f);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), sz, sel ? !tc : tc, EpdFontFamily::REGULAR, 86);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2),
+                  sz, sel ? !tc : tc, EpdFontFamily::REGULAR, 86);
+    }
+    drawnRows++;
+  }
+
+  if (sdApps.empty()) {
+    int hintY = listTop + drawnRows * lineH + 14;
+    if (hintY + 46 < sh - BOTTOM_BAR_H) {
+      uiText(r, FONT_SMALL, 14, hintY, "No .bin apps in /apps/ on microSD.", sw - 28, tc);
+      uiText(r, FONT_SMALL, 14, hintY + 22, "Copy ESP32-S3 .bin to /apps/ to sideload (UP+DOWN restores).", sw - 28, tc);
     }
   }
 
-  uiDrawBottomBar(r, "Rescan", "Boot ota0", "Home", "Sideload");
+  uiDrawBottomBar(r, "Rescan", "Boot ota0", "Home", sdAppSel == 0 ? "Play" : "Sideload");
 }
 
 void handleSdAppsTap(GfxRenderer& r, int x, int y) {
@@ -254,37 +282,45 @@ void handleSdAppsTap(GfxRenderer& r, int x, int y) {
       gScreenDirty = true;
     } else if (bar == 3) {
       extern HalGPIO gGpio;
-      flashAndBootApp(r, gGpio, sdAppSel);
+      launchSelectedSdApp(r, gGpio);
     }
     return;
   }
 
   const int listTop = STATUS_BAR_H + 36;
-  const int lineH = 38;
+  const int lineH = 42;
   int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
+  int totalItems = BUILTIN_APP_COUNT + (int)sdApps.size();
   int startIdx = (sdAppSel >= maxVis) ? (sdAppSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
     int idx = startIdx + (y - listTop) / lineH;
-    if (idx >= 0 && idx < (int)sdApps.size()) {
+    if (idx >= 0 && idx < totalItems) {
       sdAppSel = idx;
-      gScreenDirty = true;
+      if (idx == 0) {
+        // Direct tap on built-in Sudoku launches immediately
+        extern HalGPIO gGpio;
+        launchSelectedSdApp(r, gGpio);
+      } else {
+        gScreenDirty = true;
+      }
     }
   }
 }
 
 void handleSdAppsKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
+  int totalItems = BUILTIN_APP_COUNT + (int)sdApps.size();
   if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_UP && !sdApps.empty()) {
-    sdAppSel = (sdAppSel + (int)sdApps.size() - 1) % (int)sdApps.size();
+  else if (ev.hidCode == HID_KEY_UP && totalItems > 0) {
+    sdAppSel = (sdAppSel + totalItems - 1) % totalItems;
     gScreenDirty = true;
-  } else if (ev.hidCode == HID_KEY_DOWN && !sdApps.empty()) {
-    sdAppSel = (sdAppSel + 1) % (int)sdApps.size();
+  } else if (ev.hidCode == HID_KEY_DOWN && totalItems > 0) {
+    sdAppSel = (sdAppSel + 1) % totalItems;
     gScreenDirty = true;
-  } else if ((ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') && !sdApps.empty()) {
+  } else if ((ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') && totalItems > 0) {
     extern GfxRenderer gRenderer;
     extern HalGPIO gGpio;
-    flashAndBootApp(gRenderer, gGpio, sdAppSel);
+    launchSelectedSdApp(gRenderer, gGpio);
   }
 }

@@ -25,6 +25,7 @@
 #include "notes_app.h"
 #include "bus_app.h"
 #include "sd_launcher.h"
+#include "sudoku_app.h"
 
 // Global state
 ProdigyConfig gConfig;
@@ -83,12 +84,15 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::NOTES_EDIT:       handleNotesEditKey(ev); break;
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalKey(ev); break;
     case AppScreen::BUS_STOPS:        handleBusStopsKey(ev); break;
+    case AppScreen::SUDOKU:           handleSudokuKey(ev); break;
   }
 }
 
 static void goHomeClean() {
   if (gScreen == AppScreen::NOTES_EDIT) {
     notesSaveAndClose();
+  } else if (gScreen == AppScreen::SUDOKU) {
+    sudokuSave();
   }
   gScreen = AppScreen::HOME;
   gScreenDirty = true;
@@ -147,6 +151,7 @@ static void dispatchTap(int x, int y) {
     case AppScreen::NOTES_EDIT:       handleNotesEditTap(gRenderer, x, y); break;
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalTap(gRenderer, x, y); break;
     case AppScreen::BUS_STOPS:        handleBusStopsTap(gRenderer, x, y); break;
+    case AppScreen::SUDOKU:           handleSudokuTap(gRenderer, x, y); break;
   }
 }
 
@@ -204,6 +209,8 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
       case AppScreen::TERMINAL_SESSION:
         if (isRight) { terminalDisconnect(); gScreen = AppScreen::TERMINAL_LIST; gScreenDirty = true; }
         return;
+      case AppScreen::SUDOKU:
+        return;  // Avoid accidental puzzle exit from finger drag on the 9x9 grid
       default:
         cycleTopLevelApp(isRight ? -1 : +1);
         return;
@@ -213,6 +220,7 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
   // Vertical swipes -> natural page scroll in current screen
   bool swipeUp = (g == HalGPIO::TouchGesture::SWIPE_UP);
   switch (gScreen) {
+    case AppScreen::SUDOKU:     break;
     case AppScreen::PEPE_CHAT:  handlePepeChatSwipe(swipeUp); break;
     case AppScreen::PEPE_ROOMS: handlePepeRoomsSwipe(swipeUp); break;
     case AppScreen::NOTES_LIST: handleNotesListSwipe(swipeUp); break;
@@ -241,6 +249,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::SD_APPS) sdLauncherRefreshList();
     if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
     if (gScreen == AppScreen::BUS_ARRIVAL) busOnEnter();
+    if (gScreen == AppScreen::SUDOKU) sudokuOnEnter();
     if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
   }
@@ -261,6 +270,7 @@ static void renderCurrentScreen() {
     case AppScreen::NOTES_EDIT:       drawNotesEditScreen(gRenderer, gGpio); break;
     case AppScreen::BUS_ARRIVAL:      drawBusArrivalScreen(gRenderer, gGpio); break;
     case AppScreen::BUS_STOPS:        drawBusStopsScreen(gRenderer, gGpio); break;
+    case AppScreen::SUDOKU:           drawSudokuScreen(gRenderer, gGpio); break;
   }
 
   if (quickSettingsIsOpen()) {
@@ -423,6 +433,20 @@ static void pollSerialCommands() {
       } else if (serialCmdBuf == "TS_STOP") {
         Serial.println("[CMD] Stopping Tailscale...");
         tailscaleStop();
+      } else if (serialCmdBuf == "TS_AUTO ON") {
+        gConfig.tailscaleAutoConnect = true;
+        storageSaveConfig(gConfig);
+        Serial.println("[CMD] TS_AUTO=ON saved");
+        if (wifiMgrIsConnected() && !tailscaleIsConnected()) tailscaleStart();
+      } else if (serialCmdBuf == "TS_AUTO OFF") {
+        gConfig.tailscaleAutoConnect = false;
+        storageSaveConfig(gConfig);
+        Serial.println("[CMD] TS_AUTO=OFF saved");
+      } else if (serialCmdBuf == "SUDOKU_OPEN") {
+        gScreen = AppScreen::SUDOKU;
+        sudokuOnEnter();
+        gScreenDirty = true;
+        Serial.println("[CMD] SUDOKU_OPEN triggered");
       } else if (serialCmdBuf == "TERM_INFO") {
         terminalDumpDebug();
       } else if (serialCmdBuf.startsWith("TERM_TEST")) {
@@ -559,6 +583,7 @@ void setup() {
   pepeChatBegin();
   notesBegin();
   busBegin();
+  sudokuBegin();
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();

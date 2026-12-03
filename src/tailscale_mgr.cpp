@@ -20,7 +20,10 @@ static microlink_state_t lastState = ML_STATE_IDLE;
 static char authUrlBuf[MICROLINK_AUTH_URL_MAX] = "";
 static char vpnIpStr[24] = "";
 static int peerSel = 0;
-static bool autoStartTried = false;
+static bool userStoppedTs = false;
+static bool lastWifiConnected = false;
+static unsigned long wifiUpSinceMs = 0;
+static unsigned long lastAutoTryMs = 0;
 static bool exitNodeApplied = false;
 static bool resetConfirmPending = false;
 static unsigned long lastPollMs = 0;
@@ -122,6 +125,7 @@ void tailscaleStart() {
     gScreenDirty = true;
     return;
   }
+  userStoppedTs = false;
   resetConfirmPending = false;
   exitNodeApplied = false;
   if (mlHandle) {
@@ -165,6 +169,7 @@ void tailscaleStart() {
 }
 
 void tailscaleStop() {
+  userStoppedTs = true;
   resetConfirmPending = false;
   exitNodeApplied = false;
   if (mlHandle) {
@@ -233,9 +238,29 @@ bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
 }
 
 void tailscaleLoop() {
-  if (gConfig.tailscaleAutoConnect && !autoStartTried && wifiMgrIsConnected()) {
-    autoStartTried = true;
-    tailscaleStart();
+  bool wifiNow = wifiMgrIsConnected();
+  unsigned long now = millis();
+  if (wifiNow && !lastWifiConnected) {
+    // Wi-Fi just came online -> allow Tailscale auto-connect after a brief DHCP/DNS settle
+    wifiUpSinceMs = now;
+    lastAutoTryMs = 0;
+    Serial.println("[TS] Wi-Fi connected -> Tailscale auto-connect armed");
+  }
+  lastWifiConnected = wifiNow;
+
+  if (gConfig.tailscaleAutoConnect && !userStoppedTs && wifiNow) {
+    bool settled = (now - wifiUpSinceMs >= 1500);
+    if (!mlHandle) {
+      if (settled && (lastAutoTryMs == 0 || now - lastAutoTryMs >= 10000)) {
+        lastAutoTryMs = now;
+        Serial.println("[TS] Auto-connecting Tailscale on Wi-Fi...");
+        tailscaleStart();
+      }
+    } else if (lastState == ML_STATE_ERROR && (now - lastAutoTryMs >= 15000)) {
+      lastAutoTryMs = now;
+      Serial.println("[TS] Auto-retrying Tailscale after error...");
+      tailscaleStart();
+    }
   }
   if (!mlHandle) return;
   if (millis() - lastPollMs >= 2000) {

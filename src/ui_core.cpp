@@ -7,6 +7,7 @@
 #include "notes_app.h"
 #include "bus_app.h"
 #include "tailscale_mgr.h"
+#include "wifi_mgr.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -512,6 +513,9 @@ static void toggleSetting(int idx) {
     case 6:
       gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
       storageSaveConfig(gConfig);
+      if (gConfig.tailscaleAutoConnect && wifiMgrIsConnected() && !tailscaleIsConnected()) {
+        tailscaleStart();
+      }
       break;
     case 7:
       sdFormatConfirm = false;
