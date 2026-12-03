@@ -170,6 +170,7 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   copyStr(cfg.lastWifiSsid, sizeof(cfg.lastWifiSsid), root, "lastWifiSsid");
   copyStr(cfg.tailscaleAuthKey, sizeof(cfg.tailscaleAuthKey), root, "tailscaleAuthKey");
   copyStr(cfg.tailscaleHostname, sizeof(cfg.tailscaleHostname), root, "tailscaleHostname", "prodigy-sticky");
+  copyStr(cfg.tailscaleExitNode, sizeof(cfg.tailscaleExitNode), root, "tailscaleExitNode");
   const cJSON* tsAuto = cJSON_GetObjectItemCaseSensitive(root, "tailscaleAutoConnect");
   if (cJSON_IsBool(tsAuto)) cfg.tailscaleAutoConnect = cJSON_IsTrue(tsAuto);
 
@@ -207,6 +208,7 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddStringToObject(root, "lastWifiSsid", cfg.lastWifiSsid);
   cJSON_AddStringToObject(root, "tailscaleAuthKey", cfg.tailscaleAuthKey);
   cJSON_AddStringToObject(root, "tailscaleHostname", cfg.tailscaleHostname);
+  cJSON_AddStringToObject(root, "tailscaleExitNode", cfg.tailscaleExitNode);
   cJSON_AddBoolToObject(root, "tailscaleAutoConnect", cfg.tailscaleAutoConnect);
   cJSON_AddStringToObject(root, "companionUrl", cfg.companionUrl);
   cJSON_AddStringToObject(root, "browserHomeUrl", cfg.browserHomeUrl);

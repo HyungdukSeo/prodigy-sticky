@@ -73,6 +73,7 @@ struct ProdigyConfig {
   // Tailscale (MicroLink)
   char tailscaleAuthKey[128] = "";
   char tailscaleHostname[32] = "prodigy-sticky";
+  char tailscaleExitNode[24] = "";  // Selected exit node VPN IP (e.g. "100.x.y.z", empty = off)
   bool tailscaleAutoConnect = false;
 
   // Browser & Companion Bridge (for Web AI Chat / JS SPA)

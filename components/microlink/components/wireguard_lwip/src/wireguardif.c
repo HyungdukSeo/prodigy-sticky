@@ -575,6 +575,26 @@ err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index, const ip_
 	return ok ? ERR_OK : ERR_MEM;
 }
 
+err_t wireguardif_remove_allowed_ip(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, const ip_addr_t *mask) {
+	struct wireguard_device *device = netif ? (struct wireguard_device *)netif->state : NULL;
+	if (!device || peer_index >= WIREGUARD_MAX_PEERS || !ip || !mask) {
+		return ERR_ARG;
+	}
+	struct wireguard_peer *peer = &device->peers[peer_index];
+	wg_state_lock();
+	if (peer->valid) {
+		for (int x = 0; x < WIREGUARD_MAX_SRC_IPS; x++) {
+			struct wireguard_allowed_ip *allowed = &peer->allowed_source_ips[x];
+			if (allowed->valid && ip_addr_cmp(&allowed->ip, ip) && ip_addr_cmp(&allowed->mask, mask)) {
+				allowed->valid = false;
+				__atomic_thread_fence(__ATOMIC_RELEASE);
+			}
+		}
+	}
+	wg_state_unlock();
+	return ERR_OK;
+}
+
 static bool peer_add_ip(struct wireguard_peer *peer, ip_addr_t ip, ip_addr_t mask) {
 	bool result = false;
 	struct wireguard_allowed_ip *allowed;

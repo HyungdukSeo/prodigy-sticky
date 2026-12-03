@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -151,7 +152,9 @@ static void sshKbdInteractiveCb(const char*, int, const char*, int, int num_prom
   }
 }
 
-static int tcpConnectInterruptible(const char* host, uint16_t port, uint32_t bindLocalVpnIp, int timeoutSec) {
+static int tcpConnectInterruptible(const char* host, uint16_t port,
+                                   uint32_t bindLocalVpnIp, const std::string& bindIfName,
+                                   int timeoutSec) {
   struct addrinfo hints = {};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -166,7 +169,12 @@ static int tcpConnectInterruptible(const char* host, uint16_t port, uint32_t bin
     return -1;
   }
 
-  // Bind to local Tailscale VPN IP if routing over WireGuard netif
+  // Bind socket directly to wg0 (required for Tailscale Exit Node routing!)
+  if (!bindIfName.empty()) {
+    struct ifreq ifr = {};
+    strncpy(ifr.ifr_name, bindIfName.c_str(), sizeof(ifr.ifr_name) - 1);
+    setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr));
+  }
   if (bindLocalVpnIp != 0) {
     struct sockaddr_in src = {};
     src.sin_family = AF_INET;
@@ -383,14 +391,15 @@ static void termIoTask(void*) {
   sessionConnected = false;
   stopRequested = false;
 
-  // Wake WireGuard tunnel & resolve MagicDNS if target is a Tailscale peer!
+  // Wake WireGuard tunnel & resolve MagicDNS (or route via active Exit Node!)
   std::string resolvedHost = activeProfile.host;
+  std::string wgIfName;
   uint32_t bindVpnIp = 0;
   if (tailscaleIsConnected()) {
     setTermStatus("Checking Tailscale...");
-    if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, 12000)) {
+    if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 12000)) {
       char tsMsg[96];
-      snprintf(tsMsg, sizeof(tsMsg), "[Tailscale peer %s ready]", resolvedHost.c_str());
+      snprintf(tsMsg, sizeof(tsMsg), "[Tailscale %s via %s ready]", resolvedHost.c_str(), wgIfName.c_str());
       termAppendLocal(tsMsg);
     }
   }
@@ -403,7 +412,7 @@ static void termIoTask(void*) {
   termAppendLocal(intro);
   gScreenDirty = true;
 
-  int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, 12);
+  int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 12);
   if (sock < 0) {
     setTermStatus("Connect failed");
     termAppendLocal("[ERROR] TCP connect failed (check Wi-Fi/Tailscale/IP)");

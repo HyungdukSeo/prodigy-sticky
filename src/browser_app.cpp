@@ -10,6 +10,7 @@
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
+#include <net/if.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
@@ -85,9 +86,10 @@ static std::string jsonEscape(const std::string& s) {
   return out;
 }
 
-// Parse host from URL and wake Tailscale WireGuard tunnel if it's a Tailnet peer.
-// Rewrites MagicDNS hostname to resolved 100.x.y.z IP for esp_http_client.
-static std::string prepareUrlForTailscale(const std::string& url) {
+// Parse host from URL and wake Tailscale WireGuard tunnel (direct peer OR Exit Node).
+// Rewrites MagicDNS hostname to resolved 100.x.y.z IP and returns wg interface name if via WG.
+static std::string prepareUrlForTailscale(const std::string& url, std::string& outWgIf) {
+  outWgIf.clear();
   size_t schemeEnd = url.find("://");
   if (schemeEnd == std::string::npos) return url;
   size_t hostStart = schemeEnd + 3;
@@ -99,7 +101,7 @@ static std::string prepareUrlForTailscale(const std::string& url) {
 
   std::string resolvedIp;
   uint32_t localVpnIp = 0;
-  if (tailscaleEnsurePeer(host.c_str(), resolvedIp, localVpnIp, 10000) && !resolvedIp.empty()) {
+  if (tailscaleEnsurePeer(host.c_str(), resolvedIp, localVpnIp, outWgIf, 10000) && !resolvedIp.empty()) {
     if (resolvedIp != host) {
       return url.substr(0, hostStart) + resolvedIp +
              (hostEnd == std::string::npos ? "" : url.substr(hostEnd));
@@ -119,13 +121,19 @@ static bool companionPostWorker(const char* endpoint, const std::string& jsonBod
     setBrowserStatus("No Wi-Fi");
     return false;
   }
-  std::string url = prepareUrlForTailscale(std::string(gConfig.companionUrl) + endpoint);
+  std::string wgIf;
+  std::string url = prepareUrlForTailscale(std::string(gConfig.companionUrl) + endpoint, wgIf);
 
+  struct ifreq ifr = {};
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_POST;
   cfg.timeout_ms = 12000;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  if (!wgIf.empty()) {
+    strncpy(ifr.ifr_name, wgIf.c_str(), sizeof(ifr.ifr_name) - 1);
+    cfg.if_name = &ifr;
+  }
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
   if (!cli) {
@@ -187,9 +195,11 @@ static bool fetchRemoteFrameWorker(int w, int h) {
 
   char rawUrl[256];
   snprintf(rawUrl, sizeof(rawUrl), "%s/frame?w=%d&h=%d&dither=1", gConfig.companionUrl, w, h);
-  std::string url = prepareUrlForTailscale(rawUrl);
+  std::string wgIf;
+  std::string url = prepareUrlForTailscale(rawUrl, wgIf);
 
   FrameHdrCtx hctx;
+  struct ifreq ifr = {};
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_GET;
@@ -197,6 +207,10 @@ static bool fetchRemoteFrameWorker(int w, int h) {
   cfg.event_handler = frameEventHandler;
   cfg.user_data = &hctx;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  if (!wgIf.empty()) {
+    strncpy(ifr.ifr_name, wgIf.c_str(), sizeof(ifr.ifr_name) - 1);
+    cfg.if_name = &ifr;
+  }
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
   if (!cli) {
@@ -353,14 +367,20 @@ static bool fetchLitePageWorker(const std::string& rawUrl, int viewW) {
     setBrowserStatus("No Wi-Fi");
     return false;
   }
-  std::string url = prepareUrlForTailscale(rawUrl);
+  std::string wgIf;
+  std::string url = prepareUrlForTailscale(rawUrl, wgIf);
 
+  struct ifreq ifr = {};
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_GET;
   cfg.timeout_ms = 12000;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
   cfg.max_redirection_count = 5;
+  if (!wgIf.empty()) {
+    strncpy(ifr.ifr_name, wgIf.c_str(), sizeof(ifr.ifr_name) - 1);
+    cfg.if_name = &ifr;
+  }
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
   if (!cli) {

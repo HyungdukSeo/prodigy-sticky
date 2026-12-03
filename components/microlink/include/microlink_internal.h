@@ -300,6 +300,7 @@ typedef struct {
         ML_PEER_SYNC_DONE,      /* end of a full peer list: drop peers not in it */
         ML_PEER_REQ_HANDSHAKE,  /* trigger WG handshake + CallMeMaybe to vpn_ip */
         ML_PEER_REQ_CMM_ALL,    /* paced CallMeMaybe to every active peer */
+        ML_PEER_REQ_SET_EXIT_NODE, /* install 0.0.0.0/0 allowed IP on exit node peer */
     } action;
     int64_t node_id;            /* tailcfg NodeID (0 = unknown) */
     uint32_t netmap_gen;        /* full-netmap generation (0 = delta update) */
@@ -495,6 +496,7 @@ struct microlink_s {
     /* State (atomic reads from any task, writes only from coord) */
     volatile microlink_state_t state;
     volatile uint32_t vpn_ip;
+    volatile uint32_t exit_node_ip;     /* selected exit node peer VPN IP (0 = disabled) */
     uint8_t vpn_ip6[16];                /* our tailnet IPv6 address, if has_vpn_ip6 */
     volatile bool has_vpn_ip6;
 

@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
+#include "lwip/netif.h"
 #include <string.h>
 
 static const char *TAG = "ml_tcp";
@@ -65,6 +66,27 @@ esp_err_t microlink_ensure_peer_up(microlink_t *ml, uint32_t dest_ip, uint32_t t
         }
     }
     return ml_wg_mgr_peer_is_up(ml, dest_ip) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t microlink_set_exit_node(microlink_t *ml, uint32_t peer_vpn_ip) {
+    if (!ml) return ESP_ERR_INVALID_ARG;
+    __atomic_store_n(&ml->exit_node_ip, peer_vpn_ip, __ATOMIC_RELEASE);
+    return ml_wg_mgr_post_request(ml, ML_PEER_REQ_SET_EXIT_NODE, peer_vpn_ip);
+}
+
+uint32_t microlink_get_exit_node(const microlink_t *ml) {
+    if (!ml) return 0;
+    return __atomic_load_n(&ml->exit_node_ip, __ATOMIC_ACQUIRE);
+}
+
+bool microlink_get_wg_ifname(const microlink_t *ml, char *buf, size_t len) {
+    if (!ml || !ml->wg_netif || !buf || len < 4) return false;
+    struct netif *nf = (struct netif *)ml->wg_netif;
+    char tmp[NETIF_NAMESIZE] = {0};
+    if (!netif_index_to_name(netif_get_index(nf), tmp)) return false;
+    strncpy(buf, tmp, len - 1);
+    buf[len - 1] = '\0';
+    return buf[0] != '\0';
 }
 
 microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,

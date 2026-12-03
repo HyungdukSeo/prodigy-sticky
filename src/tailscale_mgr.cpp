@@ -6,6 +6,7 @@
 #include "wifi_mgr.h"
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <microlink.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -20,6 +21,7 @@ static char authUrlBuf[MICROLINK_AUTH_URL_MAX] = "";
 static char vpnIpStr[24] = "";
 static int peerSel = 0;
 static bool autoStartTried = false;
+static bool exitNodeApplied = false;
 static bool resetConfirmPending = false;
 static unsigned long lastPollMs = 0;
 
@@ -35,6 +37,15 @@ static bool isCgnatIp(uint32_t ipHostOrder) {
   return (ipHostOrder & 0xFFC00000UL) == 0x64400000UL;  // 100.64.0.0/10
 }
 
+static bool isLocalWifiSubnet(uint32_t ipHostOrder) {
+  if (ipHostOrder == 0 || WiFi.status() != WL_CONNECTED) return false;
+  IPAddress lip = WiFi.localIP();
+  IPAddress mask = WiFi.subnetMask();
+  uint32_t localH = ((uint32_t)lip[0] << 24) | ((uint32_t)lip[1] << 16) | ((uint32_t)lip[2] << 8) | lip[3];
+  uint32_t maskH  = ((uint32_t)mask[0] << 24) | ((uint32_t)mask[1] << 16) | ((uint32_t)mask[2] << 8) | mask[3];
+  return (ipHostOrder & maskH) == (localH & maskH);
+}
+
 static void onMlState(microlink_t* ml, microlink_state_t st, void*) {
   if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
   lastState = st;
@@ -46,6 +57,7 @@ static void onMlState(microlink_t* ml, microlink_state_t st, void*) {
     authUrlBuf[0] = '\0';
     uint32_t ip = microlink_get_vpn_ip(ml);
     if (ip) microlink_ip_to_str(ip, vpnIpStr);
+    exitNodeApplied = false;
     Serial.printf("[TS] Connected! VPN IP: %s\n", vpnIpStr);
   }
   if (tsMutex) xSemaphoreGive(tsMutex);
@@ -76,6 +88,34 @@ void tailscaleBegin() {
   lastState = ML_STATE_IDLE;
 }
 
+void tailscaleSetExitNode(const char* peerIpStr) {
+  if (!peerIpStr) peerIpStr = "";
+  strncpy(gConfig.tailscaleExitNode, peerIpStr, sizeof(gConfig.tailscaleExitNode) - 1);
+  gConfig.tailscaleExitNode[sizeof(gConfig.tailscaleExitNode) - 1] = '\0';
+  storageSaveConfig(gConfig);
+
+  if (mlHandle) {
+    uint32_t ip = gConfig.tailscaleExitNode[0] ? microlink_parse_ip(gConfig.tailscaleExitNode) : 0;
+    microlink_set_exit_node(mlHandle, ip);
+    exitNodeApplied = true;
+    Serial.printf("[TS] Exit node set to: %s\n", gConfig.tailscaleExitNode[0] ? gConfig.tailscaleExitNode : "OFF");
+  }
+  gScreenDirty = true;
+}
+
+bool tailscaleHasExitNode() {
+  return mlHandle && microlink_is_connected(mlHandle) && microlink_get_exit_node(mlHandle) != 0;
+}
+
+std::string tailscaleGetExitNodeIp() {
+  if (!mlHandle) return gConfig.tailscaleExitNode;
+  uint32_t ip = microlink_get_exit_node(mlHandle);
+  if (ip == 0) return "";
+  char b[24];
+  microlink_ip_to_str(ip, b);
+  return b;
+}
+
 void tailscaleStart() {
   if (!wifiMgrIsConnected()) {
     Serial.println("[TS] Wi-Fi not connected");
@@ -83,6 +123,7 @@ void tailscaleStart() {
     return;
   }
   resetConfirmPending = false;
+  exitNodeApplied = false;
   if (mlHandle) {
     microlink_stop(mlHandle);
     microlink_destroy(mlHandle);
@@ -96,6 +137,10 @@ void tailscaleStart() {
   cfg.enable_stun = true;
   cfg.enable_disco = true;
   cfg.max_peers = 16;
+  if (gConfig.tailscaleExitNode[0]) {
+    // Guarantee the saved Exit Node always gets a WG peer slot even on large tailnets!
+    cfg.priority_peer_ip = microlink_parse_ip(gConfig.tailscaleExitNode);
+  }
 
   mlHandle = microlink_init(&cfg);
   if (!mlHandle) {
@@ -121,6 +166,7 @@ void tailscaleStart() {
 
 void tailscaleStop() {
   resetConfirmPending = false;
+  exitNodeApplied = false;
   if (mlHandle) {
     microlink_stop(mlHandle);
     microlink_destroy(mlHandle);
@@ -136,31 +182,54 @@ void tailscaleStop() {
 }
 
 bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
-                         uint32_t& outLocalVpnIp, uint32_t timeoutMs) {
+                         uint32_t& outLocalVpnIp, std::string& outWgIfName,
+                         uint32_t timeoutMs) {
   outResolvedIp = hostOrIp ? hostOrIp : "";
   outLocalVpnIp = 0;
+  outWgIfName.clear();
   if (!hostOrIp || !hostOrIp[0] || !mlHandle || !microlink_is_connected(mlHandle)) {
+    return false;
+  }
+
+  char ifname[16] = "";
+  if (!microlink_get_wg_ifname(mlHandle, ifname, sizeof(ifname))) {
     return false;
   }
 
   uint32_t destIp = microlink_parse_ip(hostOrIp);
   if (destIp == 0) {
-    // Try Tailscale MagicDNS peer resolution (e.g., "myserver" or "myserver.tail123.ts.net")
     destIp = microlink_resolve(mlHandle, hostOrIp);
   }
-  if (destIp == 0 || !isCgnatIp(destIp)) {
-    return false;  // Regular LAN / public internet target
+
+  // Case 1: Direct Tailscale peer (100.64.0.0/10 or MagicDNS peer)
+  if (destIp != 0 && isCgnatIp(destIp)) {
+    char ipStr[24];
+    microlink_ip_to_str(destIp, ipStr);
+    outResolvedIp = ipStr;
+    outLocalVpnIp = microlink_get_vpn_ip(mlHandle);
+    outWgIfName = ifname;
+    Serial.printf("[TS] Waking WG tunnel for Tailnet peer %s (%s) via %s...\n", hostOrIp, ipStr, ifname);
+    microlink_ensure_peer_up(mlHandle, destIp, timeoutMs);
+    return true;
   }
 
-  char ipStr[24];
-  microlink_ip_to_str(destIp, ipStr);
-  outResolvedIp = ipStr;
-  outLocalVpnIp = microlink_get_vpn_ip(mlHandle);
+  // Case 2: Exit Node active -> route external / remote-LAN traffic through Exit Node!
+  uint32_t exitIp = microlink_get_exit_node(mlHandle);
+  if (exitIp != 0) {
+    // Keep exact local Wi-Fi LAN subnet accessible directly
+    if (destIp != 0 && isLocalWifiSubnet(destIp)) {
+      return false;
+    }
+    outLocalVpnIp = microlink_get_vpn_ip(mlHandle);
+    outWgIfName = ifname;
+    char exitStr[24];
+    microlink_ip_to_str(exitIp, exitStr);
+    Serial.printf("[TS] Routing %s via Exit Node %s (%s)...\n", hostOrIp, exitStr, ifname);
+    microlink_ensure_peer_up(mlHandle, exitIp, timeoutMs);
+    return true;
+  }
 
-  Serial.printf("[TS] Waking WireGuard tunnel for peer %s (%s)...\n", hostOrIp, ipStr);
-  esp_err_t err = microlink_ensure_peer_up(mlHandle, destIp, timeoutMs);
-  Serial.printf("[TS] Peer %s tunnel status: %s\n", ipStr, err == ESP_OK ? "UP" : "TIMEOUT");
-  return true;
+  return false;
 }
 
 void tailscaleLoop() {
@@ -187,6 +256,16 @@ void tailscaleLoop() {
       size_t prev = peerRows.size();
       refreshPeersLocked();
       if (peerRows.size() != prev && gScreen == AppScreen::TAILSCALE) dirty = true;
+
+      // Auto-apply saved Exit Node once peers arrive
+      if (!exitNodeApplied && gConfig.tailscaleExitNode[0] && !peerRows.empty()) {
+        uint32_t eip = microlink_parse_ip(gConfig.tailscaleExitNode);
+        if (eip != 0) {
+          microlink_set_exit_node(mlHandle, eip);
+          exitNodeApplied = true;
+          dirty = true;
+        }
+      }
     }
     if (tsMutex) xSemaphoreGive(tsMutex);
     if (dirty) gScreenDirty = true;
@@ -210,6 +289,24 @@ const char* tailscaleStatusShort() {
   }
 }
 
+static void toggleSelectedExitNode() {
+  if (!tailscaleIsConnected()) return;
+  std::string chosenIp;
+  if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
+  if (peerSel >= 0 && peerSel < (int)peerRows.size()) {
+    chosenIp = peerRows[peerSel].ip;
+  }
+  if (tsMutex) xSemaphoreGive(tsMutex);
+  if (chosenIp.empty()) return;
+
+  std::string curExit = tailscaleGetExitNodeIp();
+  if (curExit == chosenIp) {
+    tailscaleSetExitNode("");  // Turn exit node OFF
+  } else {
+    tailscaleSetExitNode(chosenIp.c_str());
+  }
+}
+
 void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
   const int sh = r.getScreenHeight();
@@ -223,26 +320,38 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
   authSnap = authUrlBuf;
   ipSnap = vpnIpStr;
   peersSnap = peerRows;
+  if (peerSel >= (int)peersSnap.size() && !peersSnap.empty()) peerSel = (int)peersSnap.size() - 1;
   if (tsMutex) xSemaphoreGive(tsMutex);
+
+  std::string curExit = tailscaleGetExitNodeIp();
+  std::string curExitName = curExit;
+  for (const auto& p : peersSnap) {
+    if (p.ip == curExit) { curExitName = p.hostname; break; }
+  }
 
   r.clearScreen();
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
   uiDrawStatusBar(r, gpio, "Tailscale VPN");
 
-  int y = STATUS_BAR_H + 8;
+  int y = STATUS_BAR_H + 6;
   char line1[96];
-  snprintf(line1, sizeof(line1), "State: %s   Host: %s",
+  snprintf(line1, sizeof(line1), "IP: %s  (%s)",
            tailscaleStatusShort(), gConfig.tailscaleHostname);
   uiText(r, FONT_SMALL, 10, y, line1, sw - 20, tc, EpdFontFamily::BOLD);
-  y += 22;
+  y += 20;
 
-  char keyInfo[64];
-  snprintf(keyInfo, sizeof(keyInfo), "AuthKey: %s",
-           gConfig.tailscaleAuthKey[0] ? "Configured (tskey-...)" : "None (Interactive QR Login)");
-  uiText(r, FONT_SMALL, 10, y, keyInfo, sw - 20, tc);
-  y += 22;
+  char line2[96];
+  if (tailscaleIsConnected()) {
+    snprintf(line2, sizeof(line2), "Exit Node: %s",
+             curExitName.empty() ? "OFF (Direct)" : curExitName.c_str());
+  } else {
+    snprintf(line2, sizeof(line2), "AuthKey: %s",
+             gConfig.tailscaleAuthKey[0] ? "Configured (tskey-...)" : "None (QR Login)");
+  }
+  uiText(r, FONT_SMALL, 10, y, line2, sw - 20, tc);
+  y += 20;
   uiLine(r, 6, y, sw - 6, y, tc);
-  y += 8;
+  y += 6;
 
   if (stSnap == ML_STATE_NEEDS_LOGIN && !authSnap.empty()) {
     uiText(r, FONT_UI, 10, y, "Scan QR on phone to approve this device:", sw - 20, tc, EpdFontFamily::BOLD);
@@ -255,10 +364,10 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
     uiText(r, FONT_SMALL, 10, y, authSnap.c_str(), sw - 20, tc);
   } else if (tailscaleIsConnected()) {
-    char pHdr[48];
-    snprintf(pHdr, sizeof(pHdr), "Tailnet Peers (%d) - tap to SSH:", (int)peersSnap.size());
+    char pHdr[64];
+    snprintf(pHdr, sizeof(pHdr), "Peers (%d) - Tap select, 'Set Exit' or 'SSH':", (int)peersSnap.size());
     uiText(r, FONT_SMALL, 10, y, pHdr, sw - 20, tc, EpdFontFamily::BOLD);
-    y += 22;
+    y += 20;
 
     const int lineH = 34;
     int maxVis = (sh - y - BOTTOM_BAR_H - 4) / lineH;
@@ -270,9 +379,12 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
       int ry = y + i * lineH;
       bool sel = (idx == peerSel);
       const auto& p = peersSnap[idx];
+      bool isExit = (!curExit.empty() && p.ip == curExit);
       if (sel) uiFillRect(r, 6, ry, sw - 12, lineH - 2, tc);
-      char l[64];
-      snprintf(l, sizeof(l), "%s %s", p.online ? "*" : "-", p.hostname.c_str());
+      else if (isExit) r.drawRect(6, ry, sw - 12, lineH - 2, tc);
+
+      char l[80];
+      snprintf(l, sizeof(l), "%s%s %s", isExit ? "[EXIT] " : "", p.online ? "*" : "-", p.hostname.c_str());
       uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, ry, lineH - 2), l, sw - 150, sel ? !tc : tc);
       uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, ry, lineH - 2), p.ip.c_str(), sel ? !tc : tc);
     }
@@ -284,11 +396,13 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
            sw - 28, tc);
   }
 
+  bool selIsExit = (!curExit.empty() && peerSel >= 0 && peerSel < (int)peersSnap.size() && peersSnap[peerSel].ip == curExit);
   const char* b0 = mlHandle ? "Stop" : "Start";
+  const char* b1 = tailscaleIsConnected() ? (selIsExit ? "Clr Exit" : "Set Exit") : "AuthKey";
   const char* b3 = tailscaleIsConnected()
                        ? "SSH Peer"
                        : (resetConfirmPending ? "Confirm!" : "Reset");
-  uiDrawBottomBar(r, b0, "AuthKey", "Home", b3);
+  uiDrawBottomBar(r, b0, b1, "Home", b3);
 }
 
 void handleTailscaleTap(GfxRenderer& r, int x, int y) {
@@ -299,10 +413,14 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
       else tailscaleStart();
     } else if (bar == 1) {
       resetConfirmPending = false;
-      gTextInput.open("Tailscale Auth Key (blank=QR)", gConfig.tailscaleAuthKey, false, [](const std::string& v) {
-        strncpy(gConfig.tailscaleAuthKey, v.c_str(), sizeof(gConfig.tailscaleAuthKey) - 1);
-        storageSaveConfig(gConfig);
-      });
+      if (tailscaleIsConnected()) {
+        toggleSelectedExitNode();
+      } else {
+        gTextInput.open("Tailscale Auth Key (blank=QR)", gConfig.tailscaleAuthKey, false, [](const std::string& v) {
+          strncpy(gConfig.tailscaleAuthKey, v.c_str(), sizeof(gConfig.tailscaleAuthKey) - 1);
+          storageSaveConfig(gConfig);
+        });
+      }
     } else if (bar == 2) {
       resetConfirmPending = false;
       gScreen = AppScreen::HOME;
@@ -333,22 +451,19 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
   }
 
   if (tailscaleIsConnected()) {
-    int listTop = STATUS_BAR_H + 8 + 22 + 22 + 8 + 22;
+    int listTop = STATUS_BAR_H + 6 + 20 + 20 + 6 + 20;
     const int lineH = 34;
     int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
     if (maxVis < 1) maxVis = 1;
     int startIdx = (peerSel >= maxVis) ? (peerSel - maxVis + 1) : 0;
     if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
       int idx = startIdx + (y - listTop) / lineH;
-      std::string ip, host;
       if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
       if (idx >= 0 && idx < (int)peerRows.size()) {
         peerSel = idx;
-        ip = peerRows[idx].ip;
-        host = peerRows[idx].hostname;
       }
       if (tsMutex) xSemaphoreGive(tsMutex);
-      if (!ip.empty()) terminalQuickConnect(ip.c_str(), host.c_str());
+      gScreenDirty = true;
     }
   }
 }
@@ -366,6 +481,8 @@ void handleTailscaleKey(const KeyEvent& ev) {
     if (!peerRows.empty()) peerSel = (peerSel + 1) % (int)peerRows.size();
     if (tsMutex) xSemaphoreGive(tsMutex);
     gScreenDirty = true;
+  } else if (ev.ascii == 'x' || ev.ascii == 'X') {
+    toggleSelectedExitNode();
   } else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
     if (tailscaleIsConnected()) {
       std::string ip, host;

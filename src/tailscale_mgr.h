@@ -13,11 +13,16 @@ const char* tailscaleStatusShort();
 void tailscaleStart();
 void tailscaleStop();
 
-// Resolve MagicDNS or 100.64.0.0/10 Tailnet IP, trigger WireGuard handshake,
-// and wait until peer tunnel is up. Returns true if target is a Tailscale peer
-// (outResolvedIp = "100.x.y.z", outLocalVpnIp = host-order local VPN IP).
+// Select or clear Tailscale Exit Node (peerIpStr = "100.x.y.z" or "" to disable)
+void tailscaleSetExitNode(const char* peerIpStr);
+bool tailscaleHasExitNode();
+std::string tailscaleGetExitNodeIp();
+
+// Resolve MagicDNS / 100.64.0.0/10 Tailnet peer OR route via active Exit Node.
+// Returns true if traffic should be bound to outWgIfName ("wg0") + outLocalVpnIp.
 bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
-                         uint32_t& outLocalVpnIp, uint32_t timeoutMs = 10000);
+                         uint32_t& outLocalVpnIp, std::string& outWgIfName,
+                         uint32_t timeoutMs = 10000);
 
 void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio);
 void handleTailscaleTap(GfxRenderer& r, int x, int y);

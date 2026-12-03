@@ -13,7 +13,7 @@
 3. **Tailscale 하이브리드 VPN (`MicroLink`)**
    - ESP32-S3 온디바이스에서 `ts2021` + WireGuard + STUN/DISCO + DERP 릴레이로 Tailnet(`100.x.y.z`) 직접 접속.
    - **Auth Key (`tskey-auth-...`)** 또는 **무키 인터랙티브 로그인(QR 코드 화면 표시 → 스마트폰 승인)** 모두 지원.
-   - Tailnet 피어 목록 조회 및 원탭 SSH 연결.
+   - Tailnet 피어 목록 조회, 원탭 SSH 연결, 및 **클라이언트 Exit Node 지정/해제** (`Set Exit` / `Clr Exit` 또는 BLE 키보드 `X`, 선택 시 Terminal·Browser 외부 트래픽이 WireGuard `wg0`를 통해 지정된 Exit Node로 라우팅되며 재부팅 후에도 자동 유지).
 4. **브라우저 (외부 서버 Web AI Chat + Tailscale 웹 접속)**
    - **Remote Chromium 모드 (Companion 브리지)**: Tailscale/LAN 내부 PC·서버에서 [`companion/server.py`](companion/server.py)를 실행하면, 실제 Headless Chromium 화면을 800×480 E-Ink 1-bit 디더링 프레임으로 수신하고 터치 탭·스크롤 및 BLE 키보드 명령을 그대로 전달(외부 Web AI Chat 서버, Open WebUI, ChatGPT/Claude/Gemini 웹, Tailscale 로그인 페이지 완벽 지원).
    - **Lite HTML 모드 (온디바이스 단독)**: 별도 서버 없이 HTTP/HTTPS 페이지를 직접 파싱·렌더링(SD 한글 폰트 지원).

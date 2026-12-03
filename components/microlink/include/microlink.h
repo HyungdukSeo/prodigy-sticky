@@ -445,6 +445,22 @@ microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,
 esp_err_t microlink_ensure_peer_up(microlink_t *ml, uint32_t dest_ip, uint32_t timeout_ms);
 
 /**
+ * @brief Select (or clear) a Tailscale Exit Node peer for outbound routing.
+ * @param peer_vpn_ip Exit node peer VPN IP in host byte order, or 0 to disable.
+ */
+esp_err_t microlink_set_exit_node(microlink_t *ml, uint32_t peer_vpn_ip);
+
+/**
+ * @brief Get currently selected Exit Node VPN IP (host byte order), or 0 if none.
+ */
+uint32_t microlink_get_exit_node(const microlink_t *ml);
+
+/**
+ * @brief Get the lwIP interface name for the WireGuard netif (e.g. "wg0") for SO_BINDTODEVICE.
+ */
+bool microlink_get_wg_ifname(const microlink_t *ml, char *buf, size_t len);
+
+/**
  * @brief Send data over TCP connection
  * @param sock Socket handle
  * @param data Payload

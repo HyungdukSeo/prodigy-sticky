@@ -522,6 +522,31 @@ static bool v6fwd_active(const microlink_t *ml) {
 }
 #endif
 
+static void apply_exit_node_allowed_ip(microlink_t *ml) {
+    if (!ml || !ml->wg_netif) return;
+    struct netif *netif = (struct netif *)ml->wg_netif;
+    ip_addr_t zero_ip, zero_mask;
+    IP_ADDR4(&zero_ip, 0, 0, 0, 0);
+    IP_ADDR4(&zero_mask, 0, 0, 0, 0);
+
+    uint32_t exit_ip = __atomic_load_n(&ml->exit_node_ip, __ATOMIC_ACQUIRE);
+
+    for (int i = 0; i < ml->peer_count; i++) {
+        ml_peer_t *p = &ml->peers[i];
+        if (!p->active || p->wg_peer_index < 0) continue;
+        if (exit_ip != 0 && p->vpn_ip == exit_ip) {
+            err_t err = wireguardif_add_allowed_ip(netif, (u8_t)p->wg_peer_index, &zero_ip, &zero_mask);
+            char ip_str[16];
+            microlink_ip_to_str(exit_ip, ip_str);
+            ESP_LOGI(TAG, "Exit node 0.0.0.0/0 attached to %s (%s): err=%d", p->hostname, ip_str, (int)err);
+            wg_mgr_trigger_handshake(ml, exit_ip);
+            wg_mgr_send_cmm(ml, exit_ip);
+        } else {
+            wireguardif_remove_allowed_ip(netif, (u8_t)p->wg_peer_index, &zero_ip, &zero_mask);
+        }
+    }
+}
+
 /* Add the peer's tailnet IPv6 /128 to its WireGuard peer (exit node only),
  * so its IPv6 passes the inner-source check and replies find it. */
 static void wg_peer_sync_ip6(microlink_t *ml, ml_peer_t *p) {
@@ -1082,6 +1107,13 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
             wg_peer_sync_ip6(ml, p);
+            if (__atomic_load_n(&ml->exit_node_ip, __ATOMIC_ACQUIRE) == p->vpn_ip && p->vpn_ip != 0) {
+                ip_addr_t zero_ip, zero_mask;
+                IP_ADDR4(&zero_ip, 0, 0, 0, 0);
+                IP_ADDR4(&zero_mask, 0, 0, 0, 0);
+                wireguardif_add_allowed_ip(netif, (u8_t)wg_peer_idx, &zero_ip, &zero_mask);
+                ESP_LOGI(TAG, "Re-attached Exit Node 0.0.0.0/0 to %s", p->hostname);
+            }
 
             /* Verify the WG internal peer key matches what we passed */
             struct wireguard_device *dev = (struct wireguard_device *)netif->state;
@@ -1290,6 +1322,10 @@ static void process_peer_updates(microlink_t *ml) {
             /* (Re)start from the first slot; cmm_sweep_step() paces it. */
             ml->cmm_sweep_active = true;
             ml->cmm_sweep_next = 0;
+            break;
+        case ML_PEER_REQ_SET_EXIT_NODE:
+            __atomic_store_n(&ml->exit_node_ip, update->vpn_ip, __ATOMIC_RELEASE);
+            apply_exit_node_allowed_ip(ml);
             break;
         }
         free(update);
