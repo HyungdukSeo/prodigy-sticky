@@ -15,6 +15,7 @@ static void releaseDeepSleepHolds() {
     static_cast<gpio_num_t>(TOUCH_EN),
     static_cast<gpio_num_t>(TOUCH_RST),
     static_cast<gpio_num_t>(SD_PWR_EN),
+    static_cast<gpio_num_t>(MIC_EN),
     static_cast<gpio_num_t>(BUZZER_PIN),
     static_cast<gpio_num_t>(BTN_PIN_POWER),
   };
@@ -134,6 +135,7 @@ void HalGPIO::startDeepSleep(uint64_t timerWakeSec) {
   holdOutputPin(TOUCH_EN, 0);
   holdOutputPin(TOUCH_RST, 0);
   holdOutputPin(SD_PWR_EN, 0);
+  holdOutputPin(MIC_EN, 0);
   holdOutputPin(BUZZER_PIN, 0);
 
   gpio_num_t wakePin = static_cast<gpio_num_t>(BTN_PIN_POWER);

@@ -137,6 +137,25 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
   <p class="meta" style="margin-top:10px">After upload, open <b>Settings &rarr; Firmware Update</b> on Prodigy Sticky and tap <b>Update</b>.</p>
 </div>
 
+<div class="card">
+  <b>AI Voice Note STT Settings (Korean + English)</b>
+  <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+    <select id="stt_prov">
+      <option value="groq">Groq Whisper Large v3 Turbo (Free Tier, Fast)</option>
+      <option value="openai">OpenAI Whisper / gpt-4o-mini-transcribe</option>
+      <option value="gemini">Google Gemini 2.5 Flash (Audio Direct)</option>
+      <option value="custom">Custom Whisper Server (e.g. Tailscale PC)</option>
+    </select>
+    <input id="stt_key" type="password" placeholder="API Key (leave blank to keep existing)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
+    <input id="stt_url" type="text" placeholder="Custom URL (optional, e.g. http://100.x.y.z:8000/v1/audio/transcriptions)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
+    <input id="stt_model" type="text" placeholder="Model override (optional, blank = default)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
+    <div>
+      <button onclick="saveStt()">Save STT Config</button>
+      <span id="stt_msg" class="meta" style="margin-left:10px"></span>
+    </div>
+  </div>
+</div>
+
 <script>
 let selectedFile = null;
 const drop = document.getElementById('drop');
@@ -196,10 +215,27 @@ async function delFile(path){
   loadStatus();
 }
 
+async function saveStt(){
+  const p = document.getElementById('stt_prov').value;
+  const k = document.getElementById('stt_key').value;
+  const u = document.getElementById('stt_url').value;
+  const m = document.getElementById('stt_model').value;
+  const q = '?provider=' + encodeURIComponent(p) + '&key=' + encodeURIComponent(k) +
+            '&url=' + encodeURIComponent(u) + '&model=' + encodeURIComponent(m);
+  const r = await fetch('/stt_config' + q, {method:'POST'});
+  document.getElementById('stt_msg').textContent = r.ok ? 'Saved to microSD!' : 'Save failed';
+  document.getElementById('stt_key').value = '';
+  loadStatus();
+}
+
 async function loadStatus(){
   try{
     const r = await fetch('/status');
     const d = await r.json();
+    if(d.stt_provider) document.getElementById('stt_prov').value = d.stt_provider;
+    if(d.stt_url !== undefined) document.getElementById('stt_url').value = d.stt_url;
+    if(d.stt_model !== undefined) document.getElementById('stt_model').value = d.stt_model;
+    document.getElementById('stt_msg').textContent = d.stt_key_set ? 'API Key: Configured' : 'API Key: Not Set';
     document.getElementById('info').innerHTML =
       '<b>Version:</b> ' + d.version + ' &nbsp;|&nbsp; <b>Slot:</b> ' + d.slot +
       ' &nbsp;|&nbsp; <b>SD:</b> ' + (d.sd_ready ? '<span class="ok">Ready</span>' : '<span class="bad">Missing</span>') +
@@ -487,6 +523,10 @@ static std::string buildStatusJson() {
   cJSON_AddBoolToObject(root, "sd_ready", storageIsSdReady());
   cJSON_AddStringToObject(root, "ts_ip", tailscaleIsConnected() ? tailscaleStatusShort() : "");
   cJSON_AddStringToObject(root, "wifi_ip", wifiMgrIsConnected() ? WiFi.localIP().toString().c_str() : "");
+  cJSON_AddStringToObject(root, "stt_provider", gConfig.sttProvider);
+  cJSON_AddBoolToObject(root, "stt_key_set", gConfig.sttApiKey[0] != '\0');
+  cJSON_AddStringToObject(root, "stt_url", gConfig.sttUrl);
+  cJSON_AddStringToObject(root, "stt_model", gConfig.sttModel);
 
   cJSON* arr = cJSON_CreateArray();
   for (const auto& f : updateFiles) {
@@ -576,6 +616,33 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
   if (method == "GET" && path == "/status") {
     std::string js = buildStatusJson();
     sendHttpResponse(clientFd, 200, "OK", "application/json", js.c_str(), js.size());
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "POST" && path == "/stt_config") {
+    std::string p = queryParam(query, "provider");
+    std::string k = queryParam(query, "key");
+    std::string u = queryParam(query, "url");
+    std::string m = queryParam(query, "model");
+    if (p == "groq" || p == "openai" || p == "gemini" || p == "custom") {
+      strncpy(gConfig.sttProvider, p.c_str(), sizeof(gConfig.sttProvider) - 1);
+      gConfig.sttProvider[sizeof(gConfig.sttProvider) - 1] = '\0';
+    }
+    if (!k.empty()) {
+      strncpy(gConfig.sttApiKey, k.c_str(), sizeof(gConfig.sttApiKey) - 1);
+      gConfig.sttApiKey[sizeof(gConfig.sttApiKey) - 1] = '\0';
+    }
+    strncpy(gConfig.sttUrl, u.c_str(), sizeof(gConfig.sttUrl) - 1);
+    gConfig.sttUrl[sizeof(gConfig.sttUrl) - 1] = '\0';
+    strncpy(gConfig.sttModel, m.c_str(), sizeof(gConfig.sttModel) - 1);
+    gConfig.sttModel[sizeof(gConfig.sttModel) - 1] = '\0';
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    bool saved = storageSaveConfig(gConfig);
+    gScreenDirty = true;
+    const char* msg = saved ? "{\"ok\":true}" : "{\"ok\":false}";
+    sendHttpResponse(clientFd, saved ? 200 : 500, saved ? "OK" : "Error",
+                     "application/json", msg, strlen(msg));
     closeClientClean(false);
     return;
   }

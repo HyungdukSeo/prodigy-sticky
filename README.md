@@ -21,8 +21,9 @@
 5. **터미널 (SSH2 + Telnet, 최대 10개 프로필)**
    - `IP / Host`, `Port`, `ID`, `Password`, 프로토콜(`SSH2` / `Telnet`)을 최대 **10개**까지 `/prodigy/terminals.json`에 저장하고 원탭 접속.
    - `libssh2` (mbedTLS 백엔드) 기반 SSH2 + RFC854 Telnet + VT100/ANSI 에뮬레이터 + 240줄 스크롤백 + 터치 단축바(`Ctrl+C`, `Type Cmd`, `Tab/Esc`, `Close`).
-6. **터치 GUI + 공식 Sticky 화면 제스처 + 메모장(Notes) + 한글 2벌식 입력**
-   - **공식 Sticky 제스처**: 상단 상태바 아래로 스와이프 → **Quick Settings** 오버레이(자이로/회전/다크모드/Tailscale/화면정리/슬립), 하단 엣지 위로 스와이프·상단바 탭·`UP+DOWN` 동시 누름 → **홈 이동**, 좌/우 스와이프 → 앱 전환·뒤로가기, 상/하 스와이프 → 페이지 스크롤.
+6. **터치 GUI + 공식 Sticky 화면 제스처 + 메모장(Notes) + AI 음성 메모(한/영 STT)**
+   - **AI 버튼 Push-to-Talk 음성 메모 (한국어+영어)**: 어느 화면에서든 물리 **AI 버튼(`GPIO4`)을 누르고 있으면** 즉시 녹음 화면으로 전환되어 PDM 마이크(`16 kHz / 16-bit`)로 녹음하고, 버튼을 떼면 선택한 STT 엔진(**Groq Whisper Large v3 Turbo / OpenAI Whisper / Google Gemini 2.5 Flash / 커스텀 Tailscale Whisper 서버**)으로 한·영 혼용 텍스트를 변환해 `/prodigy/notes/voice_*.txt` 노트에 자동 저장.
+   - **공식 Sticky 제스처 & 물리 버튼**: 상단 상태바 아래로 스와이프 → **Quick Settings**, 하단 엣지 위로 스와이프·상단바 탭·볼륨 **`UP+DOWN` 짧게 동시 누름** → **홈 이동**, 볼륨 **`UP+DOWN` 1.8초 길게 누름** → **딥슬립(1분 RTC 시계)**, 좌/우 스와이프 → 앱 전환·뒤로가기.
    - **Notes (메모장)**: microSD `/prodigy/notes/*.txt` 저장, 체크리스트(`[ ]`/`[x]` 터치 토글), OSK·BLE 키보드 한글 2벌식(`Ctrl+Space` 한/영 전환) 입력 지원.
    - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전 + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
 7. **무선 SD 업로드 & 온디바이스 펌웨어 업데이트 (Tailscale / Wi-Fi OTA)**

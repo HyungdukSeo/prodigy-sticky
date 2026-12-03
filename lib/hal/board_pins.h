@@ -46,3 +46,8 @@
 
 #define BUZZER_PIN 48
 
+// PDM Microphone (official reTerminal Sticky pins)
+#define MIC_CLK 19
+#define MIC_DATA 20
+#define MIC_EN 38
+

@@ -7,6 +7,8 @@
 void notesBegin();
 void notesRefreshList();
 int notesCount();
+bool notesCreateAndSave(const std::string& filename, const std::string& content);
+void notesOpenFile(const std::string& filename);
 
 // List screen
 void drawNotesListScreen(GfxRenderer& r, HalGPIO& gpio);

@@ -28,6 +28,7 @@
 #include "sudoku_app.h"
 #include "ota_update.h"
 #include "screensaver.h"
+#include "voice_note.h"
 #include <esp_sleep.h>
 
 // Global state
@@ -46,7 +47,11 @@ static Orientation gyroCandidate = Orientation::PORTRAIT;
 static int gyroHits = 0;
 static unsigned long lastClockTickMs = 0;
 static unsigned long pwrDownMs = 0;
-static bool pwrWasHeldSleep = false;
+static bool pwrVoiceStarted = false;
+static bool pwrIgnoreUntilRelease = false;
+static unsigned long chordDownMs = 0;
+static bool chordActive = false;
+static bool chordSleepFired = false;
 static String serialCmdBuf;
 
 // Preserve last active screen & clock prefs across ESP32 Deep Sleep (RTC slow memory)
@@ -112,6 +117,7 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::SUDOKU:           handleSudokuKey(ev); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateKey(ev); break;
     case AppScreen::SCREENSAVER:      break;
+    case AppScreen::VOICE_NOTE:       handleVoiceNoteKey(ev); break;
   }
 }
 
@@ -181,6 +187,7 @@ static void dispatchTap(int x, int y) {
     case AppScreen::SUDOKU:           handleSudokuTap(gRenderer, x, y); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateTap(gRenderer, x, y); break;
     case AppScreen::SCREENSAVER:      screensaverWake(); break;
+    case AppScreen::VOICE_NOTE:       handleVoiceNoteTap(gRenderer, x, y); break;
   }
 }
 
@@ -248,6 +255,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
       case AppScreen::OTA_UPDATE:
         if (isRight) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
         return;
+      case AppScreen::VOICE_NOTE:
+        if (isRight && !voiceNoteIsBusy()) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+        return;
       default:
         cycleTopLevelApp(isRight ? -1 : +1);
         return;
@@ -311,6 +321,7 @@ static void renderCurrentScreen() {
     case AppScreen::SUDOKU:           drawSudokuScreen(gRenderer, gGpio); break;
     case AppScreen::OTA_UPDATE:       drawOtaUpdateScreen(gRenderer, gGpio); break;
     case AppScreen::SCREENSAVER:      drawScreensaverScreen(gRenderer, gGpio, false); break;
+    case AppScreen::VOICE_NOTE:       drawVoiceNoteScreen(gRenderer, gGpio); break;
   }
 
   if (quickSettingsIsOpen()) {
@@ -337,7 +348,8 @@ static void enterDeepSleepClean() {
   // Remember restorable screen & clock display prefs across Deep Sleep
   AppScreen saveScr = screensaverIsActive() ? screensaverGetReturnScreen() : gScreen;
   if (saveScr == AppScreen::SCREENSAVER || saveScr == AppScreen::TERMINAL_SESSION ||
-      saveScr == AppScreen::TERMINAL_EDIT || saveScr == AppScreen::OTA_UPDATE) {
+      saveScr == AppScreen::TERMINAL_EDIT || saveScr == AppScreen::OTA_UPDATE ||
+      saveScr == AppScreen::VOICE_NOTE) {
     saveScr = AppScreen::HOME;
   }
   rtcWakeMagic = RTC_WAKE_MAGIC;
@@ -386,18 +398,34 @@ static void pollPhysicalButtons() {
     dispatchGesture(gest, gx0, gy0, gx1, gy1);
   }
 
-  // Official Sticky chord: UP + DOWN pressed together -> Go Home!
-  static bool chordHandled = false;
-  if (gGpio.isPressed(HalGPIO::BTN_UP) && gGpio.isPressed(HalGPIO::BTN_DOWN)) {
-    if (!chordHandled) {
-      chordHandled = true;
-      quickSettingsClose();
-      if (gTextInput.isOpen()) gTextInput.close();
-      goHomeClean();
+  // Volume buttons (UP + DOWN held together):
+  //   - Short simultaneous press (< 1.8s) -> Go Home (official Sticky chord)
+  //   - Long hold (>= 1.8s)               -> Clean Deep Sleep (1m RTC clock cover)
+  bool upDown = gGpio.isPressed(HalGPIO::BTN_UP);
+  bool dnDown = gGpio.isPressed(HalGPIO::BTN_DOWN);
+  if (upDown && dnDown) {
+    screensaverNoteActivity();
+    if (!chordActive) {
+      chordActive = true;
+      chordDownMs = millis();
+      chordSleepFired = false;
+    } else if (!chordSleepFired && (millis() - chordDownMs >= 1800)) {
+      chordSleepFired = true;
+      enterDeepSleepClean();
     }
     return;
-  } else {
-    chordHandled = false;
+  } else if (chordActive) {
+    // Wait until BOTH volume buttons are released so trailing finger doesn't trigger UP/DOWN
+    if (!upDown && !dnDown) {
+      chordActive = false;
+      if (!chordSleepFired) {
+        quickSettingsClose();
+        if (gTextInput.isOpen()) gTextInput.close();
+        if (screensaverIsActive()) screensaverWake();
+        else goHomeClean();
+      }
+    }
+    return;
   }
 
   if (gGpio.wasPressed(HalGPIO::BTN_UP)) {
@@ -411,20 +439,32 @@ static void pollPhysicalButtons() {
     dispatchKey(ev);
   }
 
-  // Physical POWER / AI / OK button (GPIO4):
-  // Hold >= 3s -> Clean Deep Sleep; Short press -> Confirm (Phase 2: AI shortcut)
+  // Physical AI / OK / Power button (GPIO4):
+  //   - Hold (>= 350ms) -> Push-to-Talk Voice-to-Note (switches to Voice Note, records while held,
+  //                        releasing stops recording, transcribes KR/EN, and saves to Notes!)
+  //   - Short press     -> Confirm / ENTER (or wake from Screensaver)
+  if (pwrIgnoreUntilRelease) {
+    if (!gGpio.isPressed(HalGPIO::BTN_POWER)) pwrIgnoreUntilRelease = false;
+    return;
+  }
   if (gGpio.isPressed(HalGPIO::BTN_POWER)) {
     if (pwrDownMs == 0) {
       pwrDownMs = millis();
-      pwrWasHeldSleep = false;
-    } else if (!pwrWasHeldSleep && (millis() - pwrDownMs >= 3000)) {
-      pwrWasHeldSleep = true;
-      enterDeepSleepClean();
+      pwrVoiceStarted = false;
+    } else if (!pwrVoiceStarted && (millis() - pwrDownMs >= 350)) {
+      pwrVoiceStarted = true;
+      screensaverNoteActivity();
+      quickSettingsClose();
+      if (gTextInput.isOpen()) gTextInput.close();
+      voiceNoteStartRecording(true);
     }
   } else if (pwrDownMs != 0) {
     unsigned long held = millis() - pwrDownMs;
     pwrDownMs = 0;
-    if (!pwrWasHeldSleep && held < 1500) {
+    if (pwrVoiceStarted) {
+      pwrVoiceStarted = false;
+      voiceNoteStopAndTranscribe();
+    } else if (held < 350) {
       KeyEvent ev;
       ev.hidCode = HID_KEY_ENTER;
       ev.ascii = '\n';
@@ -533,6 +573,23 @@ static void pollSerialCommands() {
         Serial.println("[CMD] SS_WAKE triggered");
       } else if (serialCmdBuf == "SS_INFO") {
         screensaverDumpDebug(gGpio);
+      } else if (serialCmdBuf == "VOICE_OPEN") {
+        gScreen = AppScreen::VOICE_NOTE;
+        gScreenDirty = true;
+        Serial.println("[CMD] VOICE_OPEN triggered");
+      } else if (serialCmdBuf.startsWith("STT_CFG ")) {
+        String rest = serialCmdBuf.substring(8);
+        int sp = rest.indexOf(' ');
+        if (sp > 0) {
+          String p = rest.substring(0, sp);
+          String k = rest.substring(sp + 1);
+          p.trim(); k.trim();
+          strncpy(gConfig.sttProvider, p.c_str(), sizeof(gConfig.sttProvider) - 1);
+          strncpy(gConfig.sttApiKey, k.c_str(), sizeof(gConfig.sttApiKey) - 1);
+          storageSaveConfig(gConfig);
+          Serial.printf("[CMD] STT_CFG saved provider=%s keyLen=%u\n",
+                        gConfig.sttProvider, (unsigned)strlen(gConfig.sttApiKey));
+        }
       } else if (serialCmdBuf == "TERM_INFO") {
         terminalDumpDebug();
       } else if (serialCmdBuf.startsWith("TERM_TEST")) {
@@ -705,6 +762,8 @@ void setup() {
   sudokuBegin();
   otaUpdateBegin();
   screensaverBegin();
+  voiceNoteBegin();
+  if (digitalRead(BTN_PIN_POWER) == LOW) pwrIgnoreUntilRelease = true;
 
   // Restore previous app screen when waking from Deep Sleep via Power button
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 && rtcWakeMagic == RTC_WAKE_MAGIC) {
@@ -744,8 +803,9 @@ void loop() {
   pepeChatLoop();
   busLoop();
   otaUpdateLoop();
+  voiceNoteLoop();
 
-  bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning();
+  bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning() || voiceNoteIsBusy();
   if (screensaverLoop(gGpio, blockAutoSleep)) {
     enterDeepSleepClean();
   }

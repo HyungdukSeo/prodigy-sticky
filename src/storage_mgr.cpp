@@ -200,6 +200,10 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   const cJSON* blon = cJSON_GetObjectItemCaseSensitive(root, "busLon");
   if (cJSON_IsNumber(blon)) cfg.busLon = blon->valuedouble;
 
+  copyStr(cfg.sttProvider, sizeof(cfg.sttProvider), root, "sttProvider", "groq");
+  copyStr(cfg.sttApiKey, sizeof(cfg.sttApiKey), root, "sttApiKey");
+  copyStr(cfg.sttUrl, sizeof(cfg.sttUrl), root, "sttUrl");
+  copyStr(cfg.sttModel, sizeof(cfg.sttModel), root, "sttModel");
   copyStr(cfg.aiProvider, sizeof(cfg.aiProvider), root, "aiProvider", "claude");
 
   cfg.wifiList.clear();
@@ -243,6 +247,10 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddStringToObject(root, "busStopName", cfg.busStopName);
   cJSON_AddNumberToObject(root, "busLat", cfg.busLat);
   cJSON_AddNumberToObject(root, "busLon", cfg.busLon);
+  cJSON_AddStringToObject(root, "sttProvider", cfg.sttProvider);
+  cJSON_AddStringToObject(root, "sttApiKey", cfg.sttApiKey);
+  cJSON_AddStringToObject(root, "sttUrl", cfg.sttUrl);
+  cJSON_AddStringToObject(root, "sttModel", cfg.sttModel);
   cJSON_AddStringToObject(root, "aiProvider", cfg.aiProvider);
 
   cJSON* wifiArr = cJSON_CreateArray();

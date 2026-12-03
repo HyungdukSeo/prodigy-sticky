@@ -27,7 +27,8 @@ enum class AppScreen : uint8_t {
   BUS_STOPS,
   SUDOKU,
   OTA_UPDATE,
-  SCREENSAVER
+  SCREENSAVER,
+  VOICE_NOTE
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
@@ -108,7 +109,13 @@ struct ProdigyConfig {
   // Terminal profiles (up to 10)
   TerminalProfile terminals[MAX_TERMINAL_PROFILES];
 
-  // Reserved for Phase 2 AI button (GPIO4) provider hookup
+  // AI Voice-to-Note STT (Korean + English via Groq/OpenAI/Gemini/Custom Whisper)
+  char sttProvider[16] = "groq";   // "groq" | "openai" | "gemini" | "custom"
+  char sttApiKey[160] = "";
+  char sttUrl[192] = "";
+  char sttModel[48] = "";
+
+  // Reserved AI provider label
   char aiProvider[16] = "claude";  // "claude" | "gemini"
 };
 

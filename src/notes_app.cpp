@@ -158,6 +158,12 @@ int notesCount() {
   return (int)noteList.size();
 }
 
+bool notesCreateAndSave(const std::string& filename, const std::string& content) {
+  bool ok = writeNoteFile(filename, content);
+  if (ok) notesRefreshList();
+  return ok;
+}
+
 static std::string nextNoteFilename() {
   int maxNum = 0;
   for (const auto& m : noteList) {
@@ -193,6 +199,11 @@ static void openNoteForEdit(const std::string& fname, bool isNew) {
       }
     });
   }
+}
+
+void notesOpenFile(const std::string& filename) {
+  notesRefreshList();
+  openNoteForEdit(filename, false);
 }
 
 static void saveActiveNote() {

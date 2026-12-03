@@ -10,6 +10,7 @@
 #include "wifi_mgr.h"
 #include "ota_update.h"
 #include "screensaver.h"
+#include "voice_note.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -427,12 +428,14 @@ static const char* SETTINGS_LABELS[] = {
   "Screensaver Style",
   "Battery Auto-Sleep",
   "Start Screensaver",
+  "Voice STT Engine",
+  "STT API Key",
+  "STT Custom URL",
   "Korean SD Font",
   "Format microSD (FAT32)",
-  "AI Button (Phase 2)",
   "Full Screen Refresh",
 };
-static constexpr int SETTINGS_COUNT = 17;
+static constexpr int SETTINGS_COUNT = (int)(sizeof(SETTINGS_LABELS) / sizeof(SETTINGS_LABELS[0]));
 
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
@@ -484,10 +487,12 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
       case 10: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
       case 11: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
       case 12: strcpy(val, "Preview >"); break;
-      case 13: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 14: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 15: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
-      case 16: strcpy(val, "Tap to clear"); break;
+      case 13: strcpy(val, voiceSttProviderLabel(gConfig.sttProvider)); break;
+      case 14: strcpy(val, gConfig.sttApiKey[0] ? "Configured" : "Not Set"); break;
+      case 15: strncpy(val, gConfig.sttUrl[0] ? gConfig.sttUrl : "(Custom only)", sizeof(val) - 1); break;
+      case 16: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 17: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 18: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
                 sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
@@ -572,9 +577,29 @@ static void toggleSetting(int idx) {
       return;
     case 13:
       sdFormatConfirm = false;
-      koreanFontBegin();
+      voiceSttCycleProvider();
       break;
     case 14:
+      sdFormatConfirm = false;
+      gTextInput.open("STT API Key (Groq/OpenAI/Gemini)", gConfig.sttApiKey, false, [](const std::string& v) {
+        strncpy(gConfig.sttApiKey, v.c_str(), sizeof(gConfig.sttApiKey) - 1);
+        gConfig.sttApiKey[sizeof(gConfig.sttApiKey) - 1] = '\0';
+        storageSaveConfig(gConfig);
+      });
+      break;
+    case 15:
+      sdFormatConfirm = false;
+      gTextInput.open("Custom Whisper URL (http://...)", gConfig.sttUrl, false, [](const std::string& v) {
+        strncpy(gConfig.sttUrl, v.c_str(), sizeof(gConfig.sttUrl) - 1);
+        gConfig.sttUrl[sizeof(gConfig.sttUrl) - 1] = '\0';
+        storageSaveConfig(gConfig);
+      });
+      break;
+    case 16:
+      sdFormatConfirm = false;
+      koreanFontBegin();
+      break;
+    case 17:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -582,13 +607,7 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 15:
-      sdFormatConfirm = false;
-      if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
-      else strcpy(gConfig.aiProvider, "claude");
-      storageSaveConfig(gConfig);
-      break;
-    case 16:
+    case 18:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;
