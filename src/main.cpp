@@ -27,6 +27,8 @@
 #include "sd_launcher.h"
 #include "sudoku_app.h"
 #include "ota_update.h"
+#include "screensaver.h"
+#include <esp_sleep.h>
 
 // Global state
 ProdigyConfig gConfig;
@@ -47,6 +49,11 @@ static unsigned long pwrDownMs = 0;
 static bool pwrWasHeldSleep = false;
 static String serialCmdBuf;
 
+// Preserve last active screen across ESP32 Deep Sleep (RTC slow memory)
+static constexpr uint32_t RTC_WAKE_MAGIC = 0x50524F44UL;
+RTC_DATA_ATTR static uint32_t rtcWakeMagic = 0;
+RTC_DATA_ATTR static uint8_t rtcWakeScreen = 0;
+
 void applyOrientation(Orientation o) {
   gConfig.orientation = o;
   switch (o) {
@@ -61,6 +68,11 @@ void applyOrientation(Orientation o) {
 }
 
 static void dispatchKey(const KeyEvent& ev) {
+  if (ev.pressed) screensaverNoteActivity();
+  if (screensaverIsActive()) {
+    if (ev.pressed) screensaverWake();
+    return;
+  }
   if (gTextInput.isOpen()) {
     gTextInput.handleKey(ev);
     return;
@@ -87,6 +99,7 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::BUS_STOPS:        handleBusStopsKey(ev); break;
     case AppScreen::SUDOKU:           handleSudokuKey(ev); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateKey(ev); break;
+    case AppScreen::SCREENSAVER:      break;
   }
 }
 
@@ -155,11 +168,17 @@ static void dispatchTap(int x, int y) {
     case AppScreen::BUS_STOPS:        handleBusStopsTap(gRenderer, x, y); break;
     case AppScreen::SUDOKU:           handleSudokuTap(gRenderer, x, y); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateTap(gRenderer, x, y); break;
+    case AppScreen::SCREENSAVER:      screensaverWake(); break;
   }
 }
 
 static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int y1) {
   (void)x0; (void)y0;
+  screensaverNoteActivity();
+  if (screensaverIsActive()) {
+    screensaverWake();
+    return;
+  }
   if (g == HalGPIO::TouchGesture::TAP) {
     dispatchTap(x1, y1);
     return;
@@ -279,6 +298,7 @@ static void renderCurrentScreen() {
     case AppScreen::BUS_STOPS:        drawBusStopsScreen(gRenderer, gGpio); break;
     case AppScreen::SUDOKU:           drawSudokuScreen(gRenderer, gGpio); break;
     case AppScreen::OTA_UPDATE:       drawOtaUpdateScreen(gRenderer, gGpio); break;
+    case AppScreen::SCREENSAVER:      drawScreensaverScreen(gRenderer, gGpio, false); break;
   }
 
   if (quickSettingsIsOpen()) {
@@ -299,6 +319,18 @@ static void renderCurrentScreen() {
 
 static void enterDeepSleepClean() {
   Serial.println("[SYS] Shutting down subsystems for deep sleep...");
+  if (gScreen == AppScreen::NOTES_EDIT) notesSaveAndClose();
+  if (gScreen == AppScreen::SUDOKU) sudokuSave();
+
+  // Remember restorable screen across Deep Sleep
+  AppScreen saveScr = screensaverIsActive() ? screensaverGetReturnScreen() : gScreen;
+  if (saveScr == AppScreen::SCREENSAVER || saveScr == AppScreen::TERMINAL_SESSION ||
+      saveScr == AppScreen::TERMINAL_EDIT || saveScr == AppScreen::OTA_UPDATE) {
+    saveScr = AppScreen::HOME;
+  }
+  rtcWakeMagic = RTC_WAKE_MAGIC;
+  rtcWakeScreen = (uint8_t)saveScr;
+
   terminalDisconnect();
   pepeChatDisconnect();
   otaServerStop();
@@ -311,9 +343,8 @@ static void enterDeepSleepClean() {
     gRenderer.pollRefresh();
     delay(2);
   }
-  gRenderer.clearScreen();
-  uiText(gRenderer, FONT_BODY, 30, gRenderer.getScreenHeight() / 2 - 20, "Prodigy Sticky - Sleeping", 0, true, EpdFontFamily::BOLD);
-  uiText(gRenderer, FONT_SMALL, 30, gRenderer.getScreenHeight() / 2 + 10, "Press Power button to wake", 0, true);
+  // Draw Smart Hybrid Sleep Cover (Clock + SHT40 Temp/Humidity OR microSD Photo Frame)
+  drawScreensaverScreen(gRenderer, gGpio, true);
   gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
   gDisplay.deepSleep();
   gGpio.startDeepSleep();
@@ -472,6 +503,14 @@ static void pollSerialCommands() {
                       otaServerIsRunning() ? 1 : 0,
                       otaServerUrlShort().c_str(),
                       otaUpdateFileCount());
+      } else if (serialCmdBuf == "SS_OPEN") {
+        screensaverEnter();
+        Serial.println("[CMD] SS_OPEN triggered");
+      } else if (serialCmdBuf == "SS_WAKE") {
+        screensaverWake();
+        Serial.println("[CMD] SS_WAKE triggered");
+      } else if (serialCmdBuf == "SS_INFO") {
+        screensaverDumpDebug(gGpio);
       } else if (serialCmdBuf == "TERM_INFO") {
         terminalDumpDebug();
       } else if (serialCmdBuf.startsWith("TERM_TEST")) {
@@ -610,6 +649,16 @@ void setup() {
   busBegin();
   sudokuBegin();
   otaUpdateBegin();
+  screensaverBegin();
+
+  // Restore previous app screen when waking from Deep Sleep via Power button
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 && rtcWakeMagic == RTC_WAKE_MAGIC) {
+    AppScreen restored = (AppScreen)rtcWakeScreen;
+    if (restored != AppScreen::SCREENSAVER && restored <= AppScreen::SUDOKU) {
+      gScreen = restored;
+      Serial.printf("[SYS] Woke from Deep Sleep -> restoring screen %u\n", (unsigned)rtcWakeScreen);
+    }
+  }
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();
@@ -640,6 +689,11 @@ void loop() {
   pepeChatLoop();
   busLoop();
   otaUpdateLoop();
+
+  bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning();
+  if (screensaverLoop(gGpio, blockAutoSleep)) {
+    enterDeepSleepClean();
+  }
 
   if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 60000)) {
     lastClockTickMs = millis();

@@ -111,12 +111,13 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
       <select id="dir">
         <option value="updates">Firmware Update (/prodigy/updates/)</option>
         <option value="apps">SD Apps Sideload (/apps/)</option>
+        <option value="photos">Screensaver Photo (/prodigy/photos/*.bmp)</option>
       </select>
     </label>
   </div>
   <div class="drop" id="drop">
-    Click or drop <b>firmware.bin</b> (or merged <b>prodigy-sticky-*.bin</b>) here
-    <input type="file" id="file" accept=".bin,.BIN" style="display:none">
+    Click or drop <b>firmware.bin</b> (or <b>.bmp</b> for Photos) here
+    <input type="file" id="file" accept=".bin,.BIN,.bmp,.BMP" style="display:none">
   </div>
   <div id="chosen" class="meta">No file selected</div>
   <div style="margin-top:10px">
@@ -375,7 +376,7 @@ static std::string queryParam(const std::string& query, const char* key) {
   return "";
 }
 
-static std::string sanitizeBinFilename(const std::string& raw) {
+static std::string sanitizeUploadFilename(const std::string& raw, bool isPhoto) {
   // Strip any directory components
   std::string base = raw;
   size_t sl = base.find_last_of("/\\");
@@ -389,11 +390,13 @@ static std::string sanitizeBinFilename(const std::string& raw) {
     }
   }
   while (!clean.empty() && clean[0] == '.') clean.erase(clean.begin());
-  if (clean.empty()) clean = "firmware.bin";
+  if (clean.empty()) clean = isPhoto ? "photo.bmp" : "firmware.bin";
   if (clean.size() > 44) clean = clean.substr(clean.size() - 44);
+  const char* extLow = isPhoto ? ".bmp" : ".bin";
+  const char* extUp  = isPhoto ? ".BMP" : ".BIN";
   if (clean.size() < 4 ||
-      (clean.substr(clean.size() - 4) != ".bin" && clean.substr(clean.size() - 4) != ".BIN")) {
-    clean += ".bin";
+      (clean.substr(clean.size() - 4) != extLow && clean.substr(clean.size() - 4) != extUp)) {
+    clean += extLow;
   }
   return clean;
 }
@@ -614,8 +617,10 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
 
     std::string dirArg = queryParam(query, "dir");
     std::string nameArg = queryParam(query, "name");
-    std::string fname = sanitizeBinFilename(nameArg);
-    std::string dirPath = (dirArg == "apps") ? "/apps" : "/prodigy/updates";
+    bool isPhoto = (dirArg == "photos");
+    std::string fname = sanitizeUploadFilename(nameArg, isPhoto);
+    std::string dirPath = isPhoto ? "/prodigy/photos"
+                                  : ((dirArg == "apps") ? "/apps" : "/prodigy/updates");
 
     while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
     if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
@@ -689,9 +694,13 @@ static void finishUploadIfComplete() {
   bool renamed = SdMan.rename(uploadTmpPath.c_str(), uploadFinalPath.c_str());
 
   UpdateBinEntry check;
-  if (renamed) {
+  bool isPhoto = (uploadFinalPath.rfind("/prodigy/photos/", 0) == 0);
+  if (renamed && !isPhoto) {
     inspectBinFile(uploadFinalPath, uploadFileName,
                    uploadFinalPath.rfind("/apps/", 0) == 0 ? "apps" : "updates", check);
+  } else if (renamed && isPhoto) {
+    check.valid = true;
+    check.appVer = "BMP Photo";
   }
 
   char resp[256];

@@ -14,6 +14,8 @@ static void ensureDirs() {
     if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
     if (!SdMan.exists("/prodigy/fonts")) SdMan.mkdir("/prodigy/fonts");
     if (!SdMan.exists("/prodigy/logs")) SdMan.mkdir("/prodigy/logs");
+    if (!SdMan.exists("/prodigy/photos")) SdMan.mkdir("/prodigy/photos");
+    if (!SdMan.exists("/prodigy/updates")) SdMan.mkdir("/prodigy/updates");
     if (!SdMan.exists("/apps")) SdMan.mkdir("/apps");
   }
   if (lfsReady) {
@@ -167,6 +169,17 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   const cJSON* dark = cJSON_GetObjectItemCaseSensitive(root, "darkMode");
   if (cJSON_IsBool(dark)) cfg.darkMode = cJSON_IsTrue(dark);
 
+  const cJSON* ssMin = cJSON_GetObjectItemCaseSensitive(root, "screensaverMin");
+  if (cJSON_IsNumber(ssMin) && ssMin->valueint >= 0 && ssMin->valueint <= 120) {
+    cfg.screensaverMin = (uint16_t)ssMin->valueint;
+  }
+  const cJSON* ssStyle = cJSON_GetObjectItemCaseSensitive(root, "screensaverStyle");
+  if (cJSON_IsNumber(ssStyle) && ssStyle->valueint >= 0 && ssStyle->valueint <= 2) {
+    cfg.screensaverStyle = (uint8_t)ssStyle->valueint;
+  }
+  const cJSON* batSleep = cJSON_GetObjectItemCaseSensitive(root, "batteryAutoSleep");
+  if (cJSON_IsBool(batSleep)) cfg.batteryAutoSleep = cJSON_IsTrue(batSleep);
+
   copyStr(cfg.lastWifiSsid, sizeof(cfg.lastWifiSsid), root, "lastWifiSsid");
   copyStr(cfg.tailscaleAuthKey, sizeof(cfg.tailscaleAuthKey), root, "tailscaleAuthKey");
   copyStr(cfg.tailscaleHostname, sizeof(cfg.tailscaleHostname), root, "tailscaleHostname", "prodigy-sticky");
@@ -213,6 +226,9 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddNumberToObject(root, "orientation", (int)cfg.orientation);
   cJSON_AddBoolToObject(root, "gyroAuto", cfg.gyroAuto);
   cJSON_AddBoolToObject(root, "darkMode", cfg.darkMode);
+  cJSON_AddNumberToObject(root, "screensaverMin", cfg.screensaverMin);
+  cJSON_AddNumberToObject(root, "screensaverStyle", cfg.screensaverStyle);
+  cJSON_AddBoolToObject(root, "batteryAutoSleep", cfg.batteryAutoSleep);
   cJSON_AddStringToObject(root, "lastWifiSsid", cfg.lastWifiSsid);
   cJSON_AddStringToObject(root, "tailscaleAuthKey", cfg.tailscaleAuthKey);
   cJSON_AddStringToObject(root, "tailscaleHostname", cfg.tailscaleHostname);

@@ -26,7 +26,8 @@ enum class AppScreen : uint8_t {
   BUS_ARRIVAL,
   BUS_STOPS,
   SUDOKU,
-  OTA_UPDATE
+  OTA_UPDATE,
+  SCREENSAVER
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
@@ -72,6 +73,11 @@ struct ProdigyConfig {
   Orientation orientation = Orientation::PORTRAIT;
   bool gyroAuto = true;
   bool darkMode = false;
+
+  // Smart Hybrid Screensaver / Power Policy
+  uint16_t screensaverMin = 5;     // 0=OFF, 1, 3, 5, 10, 15, 30 min
+  uint8_t screensaverStyle = 0;    // 0=Clock+Info, 1=SD Photos, 2=Minimal Clock
+  bool batteryAutoSleep = true;    // true: USB=Desk Clock, Battery=Deep Sleep Cover
 
   // Wi-Fi
   std::vector<WifiProfile> wifiList;

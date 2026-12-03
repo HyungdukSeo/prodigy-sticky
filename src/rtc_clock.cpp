@@ -93,3 +93,17 @@ void rtcFormatHHMM(char* buf, size_t len) {
   localtime_r(&now, &t);
   snprintf(buf, len, "%02d:%02d", t.tm_hour, t.tm_min);
 }
+
+void rtcFormatDate(char* buf, size_t len) {
+  static const char* WDAYS[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+  time_t now = time(nullptr);
+  if (now < 1700000000) {
+    snprintf(buf, len, "Date syncing...");
+    return;
+  }
+  struct tm t;
+  localtime_r(&now, &t);
+  int wd = (t.tm_wday >= 0 && t.tm_wday < 7) ? t.tm_wday : 0;
+  snprintf(buf, len, "%04d.%02d.%02d (%s)",
+           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, WDAYS[wd]);
+}

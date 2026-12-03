@@ -9,6 +9,7 @@
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
 #include "ota_update.h"
+#include "screensaver.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -410,12 +411,16 @@ static const char* SETTINGS_LABELS[] = {
   "Tailscale Auto-Connect",
   "SD Upload Server",
   "Firmware Update (SD)",
+  "Screensaver Timeout",
+  "Screensaver Style",
+  "Battery Auto-Sleep",
+  "Start Screensaver",
   "Korean SD Font",
   "Format microSD (FAT32)",
   "AI Button (Phase 2)",
   "Full Screen Refresh",
 };
-static constexpr int SETTINGS_COUNT = 13;
+static constexpr int SETTINGS_COUNT = 17;
 
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
@@ -463,10 +468,14 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
       case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
       case 7: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
       case 8: strcpy(val, "Open >"); break;
-      case 9: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 10: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 11: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
-      case 12: strcpy(val, "Tap to clear"); break;
+      case 9: strcpy(val, screensaverTimeoutLabel(gConfig.screensaverMin)); break;
+      case 10: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
+      case 11: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
+      case 12: strcpy(val, "Preview >"); break;
+      case 13: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 14: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 15: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
+      case 16: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
                 sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
@@ -532,9 +541,28 @@ static void toggleSetting(int idx) {
       break;
     case 9:
       sdFormatConfirm = false;
-      koreanFontBegin();
+      gConfig.screensaverMin = screensaverNextTimeout(gConfig.screensaverMin);
+      storageSaveConfig(gConfig);
       break;
     case 10:
+      sdFormatConfirm = false;
+      gConfig.screensaverStyle = (uint8_t)((gConfig.screensaverStyle + 1) % 3);
+      storageSaveConfig(gConfig);
+      break;
+    case 11:
+      sdFormatConfirm = false;
+      gConfig.batteryAutoSleep = !gConfig.batteryAutoSleep;
+      storageSaveConfig(gConfig);
+      break;
+    case 12:
+      sdFormatConfirm = false;
+      screensaverEnter();
+      return;
+    case 13:
+      sdFormatConfirm = false;
+      koreanFontBegin();
+      break;
+    case 14:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -542,13 +570,13 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 11:
+    case 15:
       sdFormatConfirm = false;
       if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
       else strcpy(gConfig.aiProvider, "claude");
       storageSaveConfig(gConfig);
       break;
-    case 12:
+    case 16:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;

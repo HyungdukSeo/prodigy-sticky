@@ -29,7 +29,10 @@
    - **Settings → `SD Upload Server`**를 ON으로 켜면 포트 `8080` 웹/HTTP 서버가 열려 PC에서 Tailscale IP(`http://100.x.y.z:8080`) 또는 Wi-Fi IP로 접속해 `.bin` 파일(`firmware.bin` 및 통합 `prodigy-sticky-*.bin` 모두 자동 인식)을 microSD(`/prodigy/updates/` 또는 `/apps/`)로 바로 업로드 가능.
    - **Settings → `Firmware Update (SD)`**에서 업로드된 펌웨어의 버전·빌드일을 확인하고 **Update** 버튼으로 반대쪽 OTA 슬롯(`app0 ↔ app1`)에 안전하게 플래싱 후 재부팅 (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 자동 롤백 + 부팅 시 `UP+DOWN` 양방향 슬롯 복구 지원).
    - CLI 원라이너 업로드: `./scripts/flash.sh 100.x.y.z ota`
-8. **16 GB microSD Sideload & 내장 게임 (`SD Apps`)**
+8. **전원 연동 스마트 하이브리드 화면보호기 & 딥슬립 커버**
+   - **USB 전원 연결 시**: 유휴 시간(`1/3/5/10/15/30분`, 기본 5분) 경과 후 대형 디지털 시계 + 날짜 + **SHT40 온습도** + 버스/메모 요약(또는 `/prodigy/photos/*.bmp` 액자 슬라이드쇼) **데스크 화면보호기**로 전환(1분 갱신, Wi-Fi·Tailscale 유지, 터치/키 입력 시 즉시 복귀).
+   - **배터리 구동 시**: 유휴 시간 경과 후 시계/사진 커버를 1회 풀 리프레시로 표시하고 무선 통신을 정리한 뒤 **ESP32 Deep Sleep** 진입(전원 버튼으로 깨우면 직전 앱 자동 복원, SSH 세션/업로드 서버 활성 시 자동 슬립 차단).
+9. **16 GB microSD Sideload & 내장 게임 (`SD Apps`)**
    - **내장 9×9 스도쿠 (1–9)**: `SD Apps` 최상단에서 바로 실행. 유일해 보장 랜덤 퍼즐 생성(`Easy`/`Medium`/`Hard`), 메모(Pencil) 모드, 힌트, 충돌 표시, 세로/가로 반응형 UI, 터치·BLE 키보드 지원 및 `/prodigy/sudoku.json` 자동 저장·이어하기.
    - 32 MB 내장 플래시를 `ota_0` (8 MB Prodigy OS) + `ota_1` (8 MB SD 사이드로드 슬롯) + `spiffs` (15.8 MB LittleFS 폴백)으로 분할.
    - microSD `/apps/*.bin`에 다른 ESP32-S3 펌웨어(예: `sticky-micronotes.bin`, `sticky-os.bin`)를 넣어두면 기기에서 선택해 `ota_1`으로 즉시 사이드로드 전환 실행.
