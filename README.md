@@ -21,8 +21,10 @@
 5. **터미널 (SSH2 + Telnet, 최대 10개 프로필)**
    - `IP / Host`, `Port`, `ID`, `Password`, 프로토콜(`SSH2` / `Telnet`)을 최대 **10개**까지 `/prodigy/terminals.json`에 저장하고 원탭 접속.
    - `libssh2` (mbedTLS 백엔드) 기반 SSH2 + RFC854 Telnet + VT100/ANSI 에뮬레이터 + 240줄 스크롤백 + 터치 단축바(`Ctrl+C`, `Type Cmd`, `Tab/Esc`, `Close`).
-6. **터치 GUI + 자이로 자동 회전**
-   - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전(수동 잠금 토글 지원) + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
+6. **터치 GUI + 공식 Sticky 화면 제스처 + 메모장(Notes) + 한글 2벌식 입력**
+   - **공식 Sticky 제스처**: 상단 상태바 아래로 스와이프 → **Quick Settings** 오버레이(자이로/회전/다크모드/Tailscale/화면정리/슬립), 하단 엣지 위로 스와이프·상단바 탭·`UP+DOWN` 동시 누름 → **홈 이동**, 좌/우 스와이프 → 앱 전환·뒤로가기, 상/하 스와이프 → 페이지 스크롤.
+   - **Notes (메모장)**: microSD `/prodigy/notes/*.txt` 저장, 체크리스트(`[ ]`/`[x]` 터치 토글), OSK·BLE 키보드 한글 2벌식(`Ctrl+Space` 한/영 전환) 입력 지원.
+   - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전 + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
 7. **16 GB microSD Sideload (SD-OTA 런처 + 대용량 리소스 오프로드)**
    - 32 MB 내장 플래시를 `ota_0` (8 MB Prodigy OS) + `ota_1` (8 MB SD 사이드로드 슬롯) + `spiffs` (15.8 MB LittleFS 폴백)으로 분할.
    - microSD `/apps/*.bin`에 다른 ESP32-S3 펌웨어(예: `sticky-micronotes.bin`, `sticky-os.bin`)를 넣어두면 기기에서 선택해 `ota_1`으로 즉시 사이드로드 전환 실행.

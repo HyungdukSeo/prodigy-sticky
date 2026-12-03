@@ -28,6 +28,11 @@ static uint8_t touchUiOrient = 0;
 static bool pendingTap = false;
 static int pendingTapX = 0;
 static int pendingTapY = 0;
+static InputManager::TouchGesture pendingGesture = InputManager::TouchGesture::NONE;
+static int pendingGStartX = 0;
+static int pendingGStartY = 0;
+static int pendingGEndX = 0;
+static int pendingGEndY = 0;
 
 static void panelToLogical(uint16_t px, uint16_t py, int& lx, int& ly) {
   const int W = 800;
@@ -90,11 +95,36 @@ uint8_t InputManager::getState() {
       touchDownMs = millis();
     } else if (!tp.down && touchDownLast) {
       touchDownLast = false;
-      int x1, y1;
+      int x0, y0, x1, y1;
+      panelToLogical(touchDownX, touchDownY, x0, y0);
       panelToLogical(touchLastX, touchLastY, x1, y1);
-      pendingTap = true;
-      pendingTapX = x1;
-      pendingTapY = y1;
+      const int logicalH = (touchUiOrient == 0 || touchUiOrient == 2) ? 800 : 480;
+      const int dx = x1 - x0;
+      const int dy = y1 - y0;
+      const int adx = dx < 0 ? -dx : dx;
+      const int ady = dy < 0 ? -dy : dy;
+
+      pendingGStartX = x0;
+      pendingGStartY = y0;
+      pendingGEndX = x1;
+      pendingGEndY = y1;
+
+      if (ady >= 70 && ady * 2 >= adx * 3) {
+        if (dy > 0 && y0 < 56) {
+          pendingGesture = TouchGesture::SWIPE_DOWN_TOP_EDGE;
+        } else if (dy < 0 && y0 > (logicalH - 64)) {
+          pendingGesture = TouchGesture::SWIPE_UP_BOTTOM_EDGE;
+        } else {
+          pendingGesture = (dy < 0) ? TouchGesture::SWIPE_UP : TouchGesture::SWIPE_DOWN;
+        }
+      } else if (adx >= 80 && adx * 2 >= ady * 3) {
+        pendingGesture = (dx < 0) ? TouchGesture::SWIPE_LEFT : TouchGesture::SWIPE_RIGHT;
+      } else {
+        pendingGesture = TouchGesture::TAP;
+        pendingTap = true;
+        pendingTapX = x1;
+        pendingTapY = y1;
+      }
     } else if (tp.down) {
       touchDownLast = true;
       touchLastX = tp.x;
@@ -179,7 +209,20 @@ void InputManager::setUiOrientation(uint8_t orientation) { touchUiOrient = orien
 bool InputManager::consumeTap(int& x, int& y) {
   if (!pendingTap) return false;
   pendingTap = false;
+  if (pendingGesture == TouchGesture::TAP) pendingGesture = TouchGesture::NONE;
   x = pendingTapX;
   y = pendingTapY;
+  return true;
+}
+
+bool InputManager::consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, int& y1) {
+  if (pendingGesture == TouchGesture::NONE) return false;
+  gesture = pendingGesture;
+  pendingGesture = TouchGesture::NONE;
+  pendingTap = false;
+  x0 = pendingGStartX;
+  y0 = pendingGStartY;
+  x1 = pendingGEndX;
+  y1 = pendingGEndY;
   return true;
 }

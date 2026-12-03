@@ -37,3 +37,12 @@ void handleHomeKey(const KeyEvent& ev);
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio);
 void handleSettingsTap(GfxRenderer& r, int x, int y);
 void handleSettingsKey(const KeyEvent& ev);
+
+// Quick Settings Overlay (Official Sticky Swipe-Down from Status Bar)
+bool quickSettingsIsOpen();
+void quickSettingsOpen();
+void quickSettingsClose();
+void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio);
+void handleQuickSettingsTap(GfxRenderer& r, int x, int y);
+void handleQuickSettingsKey(const KeyEvent& ev);
+bool quickSettingsConsumeSleepRequest();

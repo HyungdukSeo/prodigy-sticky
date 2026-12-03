@@ -8,6 +8,7 @@
 #include <driver/gpio.h>
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
+#include <SDCardManager.h>
 
 #include "app_config.h"
 #include "storage_mgr.h"
@@ -22,6 +23,7 @@
 #include "tailscale_mgr.h"
 #include "browser_app.h"
 #include "pepe_chat.h"
+#include "notes_app.h"
 #include "sd_launcher.h"
 
 // Global state
@@ -61,6 +63,10 @@ static void dispatchKey(const KeyEvent& ev) {
     gTextInput.handleKey(ev);
     return;
   }
+  if (quickSettingsIsOpen()) {
+    handleQuickSettingsKey(ev);
+    return;
+  }
   switch (gScreen) {
     case AppScreen::HOME:             handleHomeKey(ev); break;
     case AppScreen::TERMINAL_LIST:    handleTerminalListKey(ev); break;
@@ -74,12 +80,54 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::SETTINGS:         handleSettingsKey(ev); break;
     case AppScreen::PEPE_CHAT:        handlePepeChatKey(ev); break;
     case AppScreen::PEPE_ROOMS:       handlePepeRoomsKey(ev); break;
+    case AppScreen::NOTES_LIST:       handleNotesListKey(ev); break;
+    case AppScreen::NOTES_EDIT:       handleNotesEditKey(ev); break;
   }
+}
+
+static void goHomeClean() {
+  if (gScreen == AppScreen::NOTES_EDIT) {
+    notesSaveAndClose();
+  }
+  gScreen = AppScreen::HOME;
+  gScreenDirty = true;
+}
+
+static void cycleTopLevelApp(int delta) {
+  static const AppScreen APP_ORDER[] = {
+    AppScreen::HOME,
+    AppScreen::TERMINAL_LIST,
+    AppScreen::PEPE_CHAT,
+    AppScreen::NOTES_LIST,
+    AppScreen::BROWSER,
+    AppScreen::TAILSCALE,
+    AppScreen::WIFI,
+    AppScreen::BLUETOOTH,
+    AppScreen::SD_APPS,
+    AppScreen::SETTINGS
+  };
+  constexpr int N = (int)(sizeof(APP_ORDER) / sizeof(APP_ORDER[0]));
+  int cur = 0;
+  for (int i = 0; i < N; i++) {
+    if (APP_ORDER[i] == gScreen) { cur = i; break; }
+  }
+  int next = (cur + delta + N) % N;
+  gScreen = APP_ORDER[next];
+  gScreenDirty = true;
 }
 
 static void dispatchTap(int x, int y) {
   if (gTextInput.isOpen()) {
     gTextInput.handleTap(gRenderer, x, y);
+    return;
+  }
+  if (quickSettingsIsOpen()) {
+    handleQuickSettingsTap(gRenderer, x, y);
+    return;
+  }
+  // Official Sticky gesture: Tap Status Bar on any app -> Go Home!
+  if (y < STATUS_BAR_H && gScreen != AppScreen::HOME) {
+    goHomeClean();
     return;
   }
   switch (gScreen) {
@@ -95,6 +143,93 @@ static void dispatchTap(int x, int y) {
     case AppScreen::SETTINGS:         handleSettingsTap(gRenderer, x, y); break;
     case AppScreen::PEPE_CHAT:        handlePepeChatTap(gRenderer, x, y); break;
     case AppScreen::PEPE_ROOMS:       handlePepeRoomsTap(gRenderer, x, y); break;
+    case AppScreen::NOTES_LIST:       handleNotesListTap(gRenderer, x, y); break;
+    case AppScreen::NOTES_EDIT:       handleNotesEditTap(gRenderer, x, y); break;
+  }
+}
+
+static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int y1) {
+  (void)x0; (void)y0;
+  if (g == HalGPIO::TouchGesture::TAP) {
+    dispatchTap(x1, y1);
+    return;
+  }
+  // While OSK modal is open, treat swipes as normal taps or ignore accidental swipes
+  if (gTextInput.isOpen()) {
+    if (g == HalGPIO::TouchGesture::SWIPE_DOWN) gTextInput.close();
+    return;
+  }
+  // Quick Settings overlay gesture handling
+  if (quickSettingsIsOpen()) {
+    if (g == HalGPIO::TouchGesture::SWIPE_UP || g == HalGPIO::TouchGesture::SWIPE_UP_BOTTOM_EDGE) {
+      quickSettingsClose();
+    }
+    return;
+  }
+
+  // Global Sticky OS edge gestures:
+  // 1) Swipe down from top status bar -> Quick Settings overlay
+  if (g == HalGPIO::TouchGesture::SWIPE_DOWN_TOP_EDGE) {
+    quickSettingsOpen();
+    return;
+  }
+  // 2) Swipe up from bottom edge -> Go Home (saves note if editing)
+  if (g == HalGPIO::TouchGesture::SWIPE_UP_BOTTOM_EDGE) {
+    goHomeClean();
+    return;
+  }
+
+  // Horizontal swipes (Official Sticky left/right navigation + sub-screen back)
+  if (g == HalGPIO::TouchGesture::SWIPE_LEFT || g == HalGPIO::TouchGesture::SWIPE_RIGHT) {
+    bool isRight = (g == HalGPIO::TouchGesture::SWIPE_RIGHT);
+    switch (gScreen) {
+      case AppScreen::NOTES_EDIT:
+        if (isRight) notesSaveAndClose();
+        return;
+      case AppScreen::PEPE_ROOMS:
+        if (isRight) { gScreen = AppScreen::PEPE_CHAT; gScreenDirty = true; }
+        return;
+      case AppScreen::PEPE_CHAT:
+        if (isRight) { gScreen = AppScreen::PEPE_ROOMS; gScreenDirty = true; }
+        else cycleTopLevelApp(+1);
+        return;
+      case AppScreen::TERMINAL_EDIT:
+        if (isRight) { gScreen = AppScreen::TERMINAL_LIST; gScreenDirty = true; }
+        return;
+      case AppScreen::TERMINAL_SESSION:
+        if (isRight) { terminalDisconnect(); gScreen = AppScreen::TERMINAL_LIST; gScreenDirty = true; }
+        return;
+      default:
+        cycleTopLevelApp(isRight ? -1 : +1);
+        return;
+    }
+  }
+
+  // Vertical swipes -> natural page scroll in current screen
+  bool swipeUp = (g == HalGPIO::TouchGesture::SWIPE_UP);
+  switch (gScreen) {
+    case AppScreen::PEPE_CHAT:  handlePepeChatSwipe(swipeUp); break;
+    case AppScreen::PEPE_ROOMS: handlePepeRoomsSwipe(swipeUp); break;
+    case AppScreen::NOTES_LIST: handleNotesListSwipe(swipeUp); break;
+    case AppScreen::NOTES_EDIT: handleNotesEditSwipe(swipeUp); break;
+    case AppScreen::TERMINAL_SESSION: {
+      KeyEvent ev;
+      ev.hidCode = swipeUp ? HID_KEY_PGDN : HID_KEY_PGUP;
+      handleTerminalSessionKey(ev);
+      break;
+    }
+    case AppScreen::BROWSER: {
+      KeyEvent ev;
+      ev.hidCode = swipeUp ? HID_KEY_PGDN : HID_KEY_PGUP;
+      handleBrowserKey(ev);
+      break;
+    }
+    default: {
+      KeyEvent ev;
+      ev.hidCode = swipeUp ? HID_KEY_DOWN : HID_KEY_UP;
+      dispatchKey(ev);
+      break;
+    }
   }
 }
 
@@ -103,6 +238,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::WIFI) wifiMgrStartScan();
     if (gScreen == AppScreen::BLUETOOTH) bleKbdStartScan();
     if (gScreen == AppScreen::SD_APPS) sdLauncherRefreshList();
+    if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
     if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
   }
@@ -120,6 +256,12 @@ static void renderCurrentScreen() {
     case AppScreen::SETTINGS:         drawSettingsScreen(gRenderer, gGpio); break;
     case AppScreen::PEPE_CHAT:        drawPepeChatScreen(gRenderer, gGpio); break;
     case AppScreen::PEPE_ROOMS:       drawPepeRoomsScreen(gRenderer, gGpio); break;
+    case AppScreen::NOTES_LIST:       drawNotesListScreen(gRenderer, gGpio); break;
+    case AppScreen::NOTES_EDIT:       drawNotesEditScreen(gRenderer, gGpio); break;
+  }
+
+  if (quickSettingsIsOpen()) {
+    drawQuickSettings(gRenderer, gGpio);
   }
 
   if (gTextInput.isOpen()) {
@@ -158,9 +300,29 @@ static void enterDeepSleepClean() {
 static void pollPhysicalButtons() {
   gGpio.update();
 
-  int tx = 0, ty = 0;
-  if (gGpio.consumeTap(tx, ty)) {
-    dispatchTap(tx, ty);
+  if (quickSettingsConsumeSleepRequest()) {
+    enterDeepSleepClean();
+    return;
+  }
+
+  HalGPIO::TouchGesture gest = HalGPIO::TouchGesture::NONE;
+  int gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
+  if (gGpio.consumeGesture(gest, gx0, gy0, gx1, gy1)) {
+    dispatchGesture(gest, gx0, gy0, gx1, gy1);
+  }
+
+  // Official Sticky chord: UP + DOWN pressed together -> Go Home!
+  static bool chordHandled = false;
+  if (gGpio.isPressed(HalGPIO::BTN_UP) && gGpio.isPressed(HalGPIO::BTN_DOWN)) {
+    if (!chordHandled) {
+      chordHandled = true;
+      quickSettingsClose();
+      if (gTextInput.isOpen()) gTextInput.close();
+      goHomeClean();
+    }
+    return;
+  } else {
+    chordHandled = false;
   }
 
   if (gGpio.wasPressed(HalGPIO::BTN_UP)) {
@@ -283,6 +445,66 @@ static void pollSerialCommands() {
         int idx = 0;
         if (serialCmdBuf.length() > 9) idx = serialCmdBuf.substring(9).toInt();
         pepeChatSelectRoomIndex(idx);
+      } else if (serialCmdBuf == "FONT_STATUS") {
+        Serial.printf("[CMD] KOREAN_FONT=%d SD=%d\n",
+                      koreanFontLoaded() ? 1 : 0, storageIsSdReady() ? 1 : 0);
+      } else if (serialCmdBuf.startsWith("SD_PUT ")) {
+        // Binary upload over USB serial: "SD_PUT /prodigy/fonts/hangul_16.bin <size>"
+        String rest = serialCmdBuf.substring(7);
+        int sp = rest.indexOf(' ');
+        if (sp > 0 && storageIsSdReady()) {
+          String path = rest.substring(0, sp);
+          size_t expected = (size_t)rest.substring(sp + 1).toInt();
+          while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+          // Ensure parent directories exist
+          int slash = path.indexOf('/', 1);
+          while (slash > 0) {
+            SdMan.mkdir(path.substring(0, slash).c_str(), true);
+            slash = path.indexOf('/', slash + 1);
+          }
+          SdMan.remove(path.c_str());
+          FsFile f;
+          if (expected > 0 && SdMan.openFileForWrite("PUT", path.c_str(), f)) {
+            Serial.println("READY");
+            Serial.flush();
+            uint8_t buf[512];
+            size_t got = 0;
+            unsigned long lastByteMs = millis();
+            while (got < expected && (millis() - lastByteMs < 8000)) {
+              int avail = Serial.available();
+              if (avail > 0) {
+                size_t want = expected - got;
+                if (want > sizeof(buf)) want = sizeof(buf);
+                if ((size_t)avail < want) want = (size_t)avail;
+                size_t n = Serial.readBytes(buf, want);
+                if (n > 0) {
+                  f.write(buf, n);
+                  got += n;
+                  lastByteMs = millis();
+                }
+              } else {
+                delay(1);
+              }
+            }
+            f.sync();
+            f.close();
+            if (got == expected) {
+              bool fontLoaded = false;
+              if (path.endsWith("hangul_16.bin")) {
+                fontLoaded = koreanFontBegin();
+                gForceFullRefresh = true;
+                gScreenDirty = true;
+              }
+              Serial.printf("[CMD] SD_PUT OK %u bytes (font=%d)\n", (unsigned)got, fontLoaded ? 1 : 0);
+            } else {
+              Serial.printf("[CMD] SD_PUT SHORT %u/%u\n", (unsigned)got, (unsigned)expected);
+            }
+          } else {
+            Serial.println("[CMD] SD_PUT OPEN_FAILED");
+          }
+        } else {
+          Serial.println("[CMD] SD_PUT BAD_ARGS_OR_NO_SD");
+        }
       }
       serialCmdBuf = "";
     } else if (serialCmdBuf.length() < 300) {
@@ -319,6 +541,7 @@ void setup() {
   tailscaleBegin();
   browserBegin();
   pepeChatBegin();
+  notesBegin();
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();

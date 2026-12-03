@@ -4,6 +4,7 @@
 #include "korean_font.h"
 #include "storage_mgr.h"
 #include "tailscale_mgr.h"
+#include "hangul_ime.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -94,6 +95,8 @@ static std::string connStatus = "Idle";
 static std::string toastMsg;
 static unsigned long toastUntilMs = 0;
 static std::string draftText;
+static bool draftKoreanMode = false;
+static HangulIme draftIme;
 static int chatScrollLines = 0;  // 0 = pinned to bottom
 static int roomListSel = 0;
 
@@ -1030,7 +1033,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
   apprSnap = curApproval;
   msgsSnap = messages;
   roomCountSnap = (int)rooms.size();
-  draftSnap = draftText;
+  draftSnap = draftText + draftIme.composingUtf8();
   if (toastUntilMs > millis()) toastSnap = toastMsg;
   xSemaphoreGive(pepeMutex);
 
@@ -1143,7 +1146,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
   r.drawLine(0, iy, sw - 1, iy, tc);
   std::string infoLine;
   if (!draftSnap.empty()) {
-    infoLine = "> " + draftSnap + "_";
+    infoLine = (draftKoreanMode ? "[KR] > " : "> ") + draftSnap + "_";
   } else if (!toastSnap.empty()) {
     infoLine = "* " + toastSnap;
   } else if (streamingSnap) {
@@ -1252,18 +1255,36 @@ void handlePepeChatTap(GfxRenderer& r, int x, int y) {
   gScreenDirty = true;
 }
 
+void handlePepeChatSwipe(bool up) {
+  if (up) chatScrollLines = (chatScrollLines > 8) ? (chatScrollLines - 8) : 0;
+  else chatScrollLines += 8;
+  gScreenDirty = true;
+}
+
 void handlePepeChatKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
+
+  bool ctrl = (ev.modifiers & 0x11) != 0;
+  bool shift = (ev.modifiers & 0x22) != 0;
+  if ((ctrl || shift) && ev.hidCode == HID_KEY_SPACE) {
+    xSemaphoreTake(pepeMutex, portMAX_DELAY);
+    draftIme.commit(draftText);
+    draftKoreanMode = !draftKoreanMode;
+    xSemaphoreGive(pepeMutex);
+    showToast(draftKoreanMode ? "Korean (2-beolsik)" : "English");
+    return;
+  }
 
   bool hasDecision = false;
   xSemaphoreTake(pepeMutex, portMAX_DELAY);
   hasDecision = curApproval.active || !curPlan.empty();
-  bool hasDraft = !draftText.empty();
+  bool hasDraft = !draftText.empty() || draftIme.hasComposition();
   xSemaphoreGive(pepeMutex);
 
   if (ev.hidCode == HID_KEY_ESCAPE) {
     if (hasDraft) {
       xSemaphoreTake(pepeMutex, portMAX_DELAY);
+      draftIme.reset();
       draftText.clear();
       xSemaphoreGive(pepeMutex);
       gScreenDirty = true;
@@ -1293,6 +1314,7 @@ void handlePepeChatKey(const KeyEvent& ev) {
   if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
     std::string toSend;
     xSemaphoreTake(pepeMutex, portMAX_DELAY);
+    draftIme.commit(draftText);
     toSend = draftText;
     draftText.clear();
     xSemaphoreGive(pepeMutex);
@@ -1308,7 +1330,7 @@ void handlePepeChatKey(const KeyEvent& ev) {
 
   if (ev.hidCode == HID_KEY_BACKSPACE) {
     xSemaphoreTake(pepeMutex, portMAX_DELAY);
-    if (!draftText.empty()) draftText.pop_back();
+    draftIme.backspace(draftText);
     xSemaphoreGive(pepeMutex);
     gScreenDirty = true;
     return;
@@ -1316,7 +1338,14 @@ void handlePepeChatKey(const KeyEvent& ev) {
 
   if (ev.ascii >= 0x20 && ev.ascii <= 0x7E) {
     xSemaphoreTake(pepeMutex, portMAX_DELAY);
-    if (draftText.size() < 480) draftText.push_back(ev.ascii);
+    if (draftText.size() < 480) {
+      if (draftKoreanMode) {
+        if (!draftIme.feedAscii(ev.ascii, draftText)) draftText.push_back(ev.ascii);
+      } else {
+        draftIme.commit(draftText);
+        draftText.push_back(ev.ascii);
+      }
+    }
     xSemaphoreGive(pepeMutex);
     gScreenDirty = true;
   }
@@ -1446,6 +1475,16 @@ void handlePepeRoomsTap(GfxRenderer& r, int x, int y) {
       selectRoomByIndex(idx);
     }
   }
+}
+
+void handlePepeRoomsSwipe(bool up) {
+  xSemaphoreTake(pepeMutex, portMAX_DELAY);
+  int cnt = (int)rooms.size();
+  xSemaphoreGive(pepeMutex);
+  if (cnt <= 0) return;
+  if (up) roomListSel = (roomListSel + 4 < cnt) ? (roomListSel + 4) : (cnt - 1);
+  else roomListSel = (roomListSel >= 4) ? (roomListSel - 4) : 0;
+  gScreenDirty = true;
 }
 
 void handlePepeRoomsKey(const KeyEvent& ev) {

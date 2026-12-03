@@ -21,7 +21,9 @@ enum class AppScreen : uint8_t {
   SD_APPS,
   SETTINGS,
   PEPE_CHAT,
-  PEPE_ROOMS
+  PEPE_ROOMS,
+  NOTES_LIST,
+  NOTES_EDIT
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---

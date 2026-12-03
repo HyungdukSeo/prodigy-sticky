@@ -4,6 +4,8 @@
 #include "storage_mgr.h"
 #include "korean_font.h"
 #include "pepe_chat.h"
+#include "notes_app.h"
+#include "tailscale_mgr.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -119,8 +121,15 @@ void uiDrawStatusBar(GfxRenderer& r, HalGPIO& gpio, const char* pageTitle) {
   const int sw = r.getScreenWidth();
   const bool tc = !gConfig.darkMode;
 
+  char titleBuf[64];
+  if (gScreen != AppScreen::HOME) {
+    snprintf(titleBuf, sizeof(titleBuf), "< %s", pageTitle ? pageTitle : "Prodigy");
+  } else {
+    snprintf(titleBuf, sizeof(titleBuf), "%s", pageTitle ? pageTitle : "Prodigy Sticky");
+  }
+
   uiText(r, FONT_SMALL, 10, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H),
-         pageTitle ? pageTitle : "Prodigy Sticky", sw / 2 - 10, tc, EpdFontFamily::BOLD);
+         titleBuf, sw / 2 - 4, tc, EpdFontFamily::BOLD);
 
   // Right-side status badges: [WiFi] [TS] [KB] [HH:MM] [BAT%]
   char status[64];
@@ -212,7 +221,7 @@ void uiDrawQrCode(GfxRenderer& r, const char* data, int cx, int yTop, int maxSiz
 }
 
 // ===========================================================================
-// HOME SCREEN (8-App Touch Icon Grid)
+// HOME SCREEN (9-App 3x3 Touch Icon Grid)
 // ===========================================================================
 
 struct HomeAppDef {
@@ -221,9 +230,11 @@ struct HomeAppDef {
   AppScreen target;
 };
 
-static const HomeAppDef HOME_APPS[8] = {
+static constexpr int HOME_APP_COUNT = 9;
+static const HomeAppDef HOME_APPS[HOME_APP_COUNT] = {
   { "Terminal",  "SSH2 / Telnet (10)",  AppScreen::TERMINAL_LIST },
   { "PePe Chat", "Native PePe AI Chat", AppScreen::PEPE_CHAT },
+  { "Notes",     "Memo & Checklist",    AppScreen::NOTES_LIST },
   { "Browser",   "Chrome / Lite HTML",  AppScreen::BROWSER },
   { "Tailscale", "VPN & Exit Node",     AppScreen::TAILSCALE },
   { "Wi-Fi",     "AP Scan & Connect",   AppScreen::WIFI },
@@ -235,14 +246,13 @@ static const HomeAppDef HOME_APPS[8] = {
 static void homeGridMetrics(GfxRenderer& r, int& cols, int& rows, int& gx, int& gy, int& cw, int& ch) {
   int sw = r.getScreenWidth();
   int sh = r.getScreenHeight();
-  bool landscape = (sw > sh);
-  cols = landscape ? 4 : 2;
-  rows = landscape ? 2 : 4;
-  int pad = 14;
+  cols = 3;
+  rows = 3;
+  int pad = 12;
   gx = pad;
-  gy = STATUS_BAR_H + 14;
+  gy = STATUS_BAR_H + 12;
   int availW = sw - pad * 2;
-  int availH = sh - gy - BOTTOM_BAR_H - 14;
+  int availH = sh - gy - BOTTOM_BAR_H - 12;
   cw = availW / cols;
   ch = availH / rows;
 }
@@ -260,13 +270,13 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
   int cols, rows, gx, gy, cw, ch;
   homeGridMetrics(r, cols, rows, gx, gy, cw, ch);
 
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < HOME_APP_COUNT; i++) {
     int c = i % cols;
     int row = i / cols;
-    int x = gx + c * cw + 6;
-    int y = gy + row * ch + 6;
-    int w = cw - 12;
-    int h = ch - 12;
+    int x = gx + c * cw + 5;
+    int y = gy + row * ch + 5;
+    int w = cw - 10;
+    int h = ch - 10;
     bool sel = (i == homeSel);
 
     if (sel) {
@@ -280,40 +290,42 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
     char sub[40];
     if (i == 1) {
       snprintf(sub, sizeof(sub), "%s", pepeChatStatusShort());
-    } else if (i == 3) {
-      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
+    } else if (i == 2) {
+      snprintf(sub, sizeof(sub), "%d saved notes", notesCount());
     } else if (i == 4) {
+      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
+    } else if (i == 5) {
       if (WiFi.status() == WL_CONNECTED) {
         snprintf(sub, sizeof(sub), "%s", WiFi.SSID().c_str());
       } else {
         snprintf(sub, sizeof(sub), "Disconnected");
       }
-    } else if (i == 5) {
-      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
     } else if (i == 6) {
+      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
+    } else if (i == 7) {
       snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready (/apps)" : "No SD Card");
     } else {
       snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
     }
 
-    int titleY = y + h / 2 - 20;
-    int subY = y + h / 2 + 8;
-    int tw = r.getTextWidth(FONT_BODY, HOME_APPS[i].title, EpdFontFamily::BOLD);
+    int titleY = y + h / 2 - 18;
+    int subY = y + h / 2 + 6;
+    int tw = r.getTextWidth(FONT_UI, HOME_APPS[i].title, EpdFontFamily::BOLD);
     int tx = x + (w - tw) / 2;
-    if (tx < x + 6) tx = x + 6;
-    uiText(r, FONT_BODY, tx, titleY, HOME_APPS[i].title, w - 12, sel ? !tc : tc, EpdFontFamily::BOLD);
+    if (tx < x + 4) tx = x + 4;
+    uiText(r, FONT_UI, tx, titleY, HOME_APPS[i].title, w - 8, sel ? !tc : tc, EpdFontFamily::BOLD);
 
     int stw = r.getTextWidth(FONT_SMALL, sub);
     int stx = x + (w - stw) / 2;
-    if (stx < x + 6) stx = x + 6;
-    uiText(r, FONT_SMALL, stx, subY, sub, w - 12, sel ? !tc : tc);
+    if (stx < x + 4) stx = x + 4;
+    uiText(r, FONT_SMALL, stx, subY, sub, w - 8, sel ? !tc : tc);
   }
 
   uiDrawBottomBar(r, "Rotate", "Next", "Refresh", "Open");
 }
 
 static void activateHomeItem(int idx) {
-  if (idx < 0 || idx >= 8) return;
+  if (idx < 0 || idx >= HOME_APP_COUNT) return;
   gScreen = HOME_APPS[idx].target;
   gScreenDirty = true;
 }
@@ -327,7 +339,7 @@ void handleHomeTap(GfxRenderer& r, int x, int y) {
       applyOrientation(next);
       storageSaveConfig(gConfig);
     }
-    else if (bar == 1) { homeSel = (homeSel + 1) % 8; gScreenDirty = true; }
+    else if (bar == 1) { homeSel = (homeSel + 1) % HOME_APP_COUNT; gScreenDirty = true; }
     else if (bar == 2) { gForceFullRefresh = true; gScreenDirty = true; }
     else if (bar == 3) { activateHomeItem(homeSel); }
     return;
@@ -340,7 +352,7 @@ void handleHomeTap(GfxRenderer& r, int x, int y) {
     int row = (y - gy) / ch;
     if (c >= 0 && c < cols && row >= 0 && row < rows) {
       int idx = row * cols + c;
-      if (idx >= 0 && idx < 8) {
+      if (idx >= 0 && idx < HOME_APP_COUNT) {
         homeSel = idx;
         activateHomeItem(idx);
       }
@@ -351,10 +363,10 @@ void handleHomeTap(GfxRenderer& r, int x, int y) {
 void handleHomeKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
   if (ev.hidCode == HID_KEY_UP || ev.hidCode == HID_KEY_LEFT) {
-    homeSel = (homeSel + 7) % 8;
+    homeSel = (homeSel + HOME_APP_COUNT - 1) % HOME_APP_COUNT;
     gScreenDirty = true;
   } else if (ev.hidCode == HID_KEY_DOWN || ev.hidCode == HID_KEY_RIGHT || ev.hidCode == HID_KEY_TAB) {
-    homeSel = (homeSel + 1) % 8;
+    homeSel = (homeSel + 1) % HOME_APP_COUNT;
     gScreenDirty = true;
   } else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
     activateHomeItem(homeSel);
@@ -535,4 +547,139 @@ void handleSettingsKey(const KeyEvent& ev) {
   else if (ev.hidCode == HID_KEY_UP) { settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_DOWN) { settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') { toggleSetting(settingsSel); }
+}
+
+// ===========================================================================
+// QUICK SETTINGS OVERLAY (Swipe Down from Status Bar on ANY Screen!)
+// ===========================================================================
+
+static bool qsOpen = false;
+static bool qsSleepReq = false;
+
+bool quickSettingsIsOpen() { return qsOpen; }
+void quickSettingsOpen() { qsOpen = true; gScreenDirty = true; }
+void quickSettingsClose() { if (qsOpen) { qsOpen = false; gScreenDirty = true; } }
+bool quickSettingsConsumeSleepRequest() {
+  if (!qsSleepReq) return false;
+  qsSleepReq = false;
+  return true;
+}
+
+static void qsMetrics(GfxRenderer& r, int& px, int& py, int& pw, int& ph, int& cols, int& rows) {
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  pw = sw - 24;
+  ph = (sh >= 600) ? 240 : 210;
+  px = 12;
+  py = STATUS_BAR_H + 8;
+  cols = 3;
+  rows = 2;
+}
+
+void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
+  if (!qsOpen) return;
+  const bool tc = !gConfig.darkMode;
+  int px, py, pw, ph, cols, rows;
+  qsMetrics(r, px, py, pw, ph, cols, rows);
+
+  // Panel background & double border
+  uiFillRect(r, px, py, pw, ph, !tc);
+  r.drawRect(px, py, pw, ph, tc);
+  r.drawRect(px + 1, py + 1, pw - 2, ph - 2, tc);
+
+  uiText(r, FONT_UI, px + 12, py + 8, "Quick Settings (Swipe Up to Close)", pw - 24, tc, EpdFontFamily::BOLD);
+  uiLine(r, px + 8, py + 32, px + pw - 8, py + 32, tc);
+
+  const int gridTop = py + 40;
+  const int gridH = ph - 48;
+  const int tw = (pw - 16) / cols;
+  const int th = gridH / rows;
+
+  const char* titles[6] = {
+    gConfig.gyroAuto ? "Gyro: AUTO" : "Gyro: LOCK",
+    "Rotate 90",
+    gConfig.darkMode ? "Dark Mode" : "Light Mode",
+    tailscaleIsConnected() ? "Tailscale ON" : "Tailscale",
+    "Clean Screen",
+    "Sleep Now"
+  };
+  bool activeFlags[6] = {
+    gConfig.gyroAuto,
+    false,
+    gConfig.darkMode,
+    tailscaleIsConnected(),
+    false,
+    false
+  };
+
+  for (int i = 0; i < 6; i++) {
+    int c = i % cols;
+    int row = i / cols;
+    int tx = px + 8 + c * tw + 4;
+    int ty = gridTop + row * th + 4;
+    uiButton(r, tx, ty, tw - 8, th - 8, titles[i], activeFlags[i]);
+  }
+}
+
+void handleQuickSettingsTap(GfxRenderer& r, int x, int y) {
+  if (!qsOpen) return;
+  int px, py, pw, ph, cols, rows;
+  qsMetrics(r, px, py, pw, ph, cols, rows);
+
+  // Tap outside panel closes overlay
+  if (x < px || x > px + pw || y < py || y > py + ph) {
+    quickSettingsClose();
+    return;
+  }
+  const int gridTop = py + 40;
+  const int gridH = ph - 48;
+  if (y < gridTop) {
+    quickSettingsClose();
+    return;
+  }
+  int c = (x - (px + 8)) / ((pw - 16) / cols);
+  int row = (y - gridTop) / (gridH / rows);
+  if (c < 0) c = 0;
+  if (c >= cols) c = cols - 1;
+  if (row < 0) row = 0;
+  if (row >= rows) row = rows - 1;
+  int idx = row * cols + c;
+
+  switch (idx) {
+    case 0:
+      gConfig.gyroAuto = !gConfig.gyroAuto;
+      storageSaveConfig(gConfig);
+      break;
+    case 1:
+      gConfig.gyroAuto = false;
+      applyOrientation((Orientation)(((int)gConfig.orientation + 1) % 4));
+      storageSaveConfig(gConfig);
+      break;
+    case 2:
+      gConfig.darkMode = !gConfig.darkMode;
+      gForceFullRefresh = true;
+      storageSaveConfig(gConfig);
+      break;
+    case 3:
+      if (tailscaleIsConnected()) tailscaleStop();
+      else tailscaleStart();
+      break;
+    case 4:
+      quickSettingsClose();
+      gForceFullRefresh = true;
+      gScreenDirty = true;
+      return;
+    case 5:
+      quickSettingsClose();
+      qsSleepReq = true;
+      return;
+  }
+  gScreenDirty = true;
+}
+
+void handleQuickSettingsKey(const KeyEvent& ev) {
+  if (!qsOpen || !ev.pressed) return;
+  if (ev.hidCode == HID_KEY_ESCAPE || ev.hidCode == HID_KEY_ENTER || ev.hidCode == HID_KEY_UP) {
+    quickSettingsClose();
+  }
 }

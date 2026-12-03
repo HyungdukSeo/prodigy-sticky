@@ -31,6 +31,18 @@ class InputManager {
   void setUiOrientation(uint8_t orientation);
   bool consumeTap(int& x, int& y);
 
+  enum class TouchGesture : uint8_t {
+    NONE = 0,
+    TAP,
+    SWIPE_LEFT,
+    SWIPE_RIGHT,
+    SWIPE_UP,
+    SWIPE_DOWN,
+    SWIPE_DOWN_TOP_EDGE,     // Quick Settings (from status bar)
+    SWIPE_UP_BOTTOM_EDGE     // Go Home (from bottom edge)
+  };
+  bool consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, int& y1);
+
  private:
 
   uint8_t currentState;

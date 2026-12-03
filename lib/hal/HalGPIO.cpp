@@ -57,6 +57,10 @@ void HalGPIO::setUiOrientation(uint8_t orientation) { inputMgr.setUiOrientation(
 
 bool HalGPIO::consumeTap(int& x, int& y) { return inputMgr.consumeTap(x, y); }
 
+bool HalGPIO::consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, int& y1) {
+  return inputMgr.consumeGesture(gesture, x0, y0, x1, y1);
+}
+
 
 void HalGPIO::startDeepSleep() {
   while (inputMgr.isPressed(BTN_POWER)) {
