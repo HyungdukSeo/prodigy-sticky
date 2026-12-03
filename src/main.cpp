@@ -49,10 +49,23 @@ static unsigned long pwrDownMs = 0;
 static bool pwrWasHeldSleep = false;
 static String serialCmdBuf;
 
-// Preserve last active screen across ESP32 Deep Sleep (RTC slow memory)
+// Preserve last active screen & clock prefs across ESP32 Deep Sleep (RTC slow memory)
 static constexpr uint32_t RTC_WAKE_MAGIC = 0x50524F44UL;
 RTC_DATA_ATTR static uint32_t rtcWakeMagic = 0;
 RTC_DATA_ATTR static uint8_t rtcWakeScreen = 0;
+RTC_DATA_ATTR static uint8_t rtcWakeOrient = 0;
+RTC_DATA_ATTR static uint8_t rtcWakeStyle = 0;
+RTC_DATA_ATTR static bool rtcWakeDark = false;
+RTC_DATA_ATTR static char rtcWakeBusArs[16] = "";
+
+static uint64_t secondsUntilNextMinute() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return 60;
+  struct tm t;
+  localtime_r(&now, &t);
+  int rem = 60 - t.tm_sec;
+  return (rem < 5) ? 60 : (uint64_t)rem;
+}
 
 void applyOrientation(Orientation o) {
   gConfig.orientation = o;
@@ -322,7 +335,7 @@ static void enterDeepSleepClean() {
   if (gScreen == AppScreen::NOTES_EDIT) notesSaveAndClose();
   if (gScreen == AppScreen::SUDOKU) sudokuSave();
 
-  // Remember restorable screen across Deep Sleep
+  // Remember restorable screen & clock display prefs across Deep Sleep
   AppScreen saveScr = screensaverIsActive() ? screensaverGetReturnScreen() : gScreen;
   if (saveScr == AppScreen::SCREENSAVER || saveScr == AppScreen::TERMINAL_SESSION ||
       saveScr == AppScreen::TERMINAL_EDIT || saveScr == AppScreen::OTA_UPDATE) {
@@ -330,6 +343,11 @@ static void enterDeepSleepClean() {
   }
   rtcWakeMagic = RTC_WAKE_MAGIC;
   rtcWakeScreen = (uint8_t)saveScr;
+  rtcWakeOrient = (uint8_t)gConfig.orientation;
+  rtcWakeStyle = gConfig.screensaverStyle;
+  rtcWakeDark = gConfig.darkMode;
+  strncpy(rtcWakeBusArs, gConfig.busArsId, sizeof(rtcWakeBusArs) - 1);
+  rtcWakeBusArs[sizeof(rtcWakeBusArs) - 1] = '\0';
 
   terminalDisconnect();
   pepeChatDisconnect();
@@ -347,7 +365,14 @@ static void enterDeepSleepClean() {
   drawScreensaverScreen(gRenderer, gGpio, true);
   gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
   gDisplay.deepSleep();
-  gGpio.startDeepSleep();
+
+  // Arm 1-minute RTC timer wake for Clock styles (disabled on Photo Frame or battery < 10%)
+  uint64_t timerSec = 0;
+  if (gConfig.screensaverStyle != (uint8_t)ScreensaverStyle::SD_PHOTOS &&
+      gGpio.getBatteryPercentage() >= 10) {
+    timerSec = secondsUntilNextMinute();
+  }
+  gGpio.startDeepSleep(timerSec);
 }
 
 static void pollPhysicalButtons() {
@@ -618,7 +643,43 @@ static void pollSerialCommands() {
   }
 }
 
+static void handleLowPowerClockWake() {
+  // Ultra-fast headless 1-minute clock refresh (~1.8s awake, NO Wi-Fi/BLE/SD/Touch!)
+  gGpio.beginLowPowerClockWake();
+  rtcBegin();
+
+  gConfig.orientation = (Orientation)(rtcWakeOrient <= 3 ? rtcWakeOrient : 0);
+  gConfig.screensaverStyle = (rtcWakeStyle <= 2 ? rtcWakeStyle : 0);
+  gConfig.darkMode = rtcWakeDark;
+  strncpy(gConfig.busArsId, rtcWakeBusArs, sizeof(gConfig.busArsId) - 1);
+  gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
+  gConfig.busStopName[0] = '\0';  // Keep SD off during low-power tick
+
+  gDisplay.begin();
+  uiSetupFonts(gRenderer);
+  switch (gConfig.orientation) {
+    case Orientation::PORTRAIT:      gRenderer.setOrientation(GfxRenderer::Portrait); break;
+    case Orientation::LANDSCAPE_CW:  gRenderer.setOrientation(GfxRenderer::LandscapeClockwise); break;
+    case Orientation::PORTRAIT_INV:  gRenderer.setOrientation(GfxRenderer::PortraitInverted); break;
+    case Orientation::LANDSCAPE_CCW: gRenderer.setOrientation(GfxRenderer::LandscapeCounterClockwise); break;
+  }
+
+  int bat = gGpio.getBatteryPercentage();
+  drawScreensaverScreen(gRenderer, gGpio, true);
+  gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
+  gDisplay.deepSleep();
+
+  // If battery drops below 10%, stop periodic clock ticks to preserve battery
+  uint64_t nextSec = (bat >= 10) ? secondsUntilNextMinute() : 0;
+  gGpio.startDeepSleep(nextSec);
+}
+
 void setup() {
+  // Fast path: 1-minute Deep Sleep RTC timer wake refreshes clock & immediately sleeps again
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && rtcWakeMagic == RTC_WAKE_MAGIC) {
+    handleLowPowerClockWake();
+  }
+
   Serial.begin(115200);
   Serial.println("\n=== Prodigy Sticky OS v" PRODIGY_VERSION " ===");
 
@@ -719,8 +780,11 @@ static void prodigyMainTask(void*) {
 }
 
 extern "C" void app_main(void) {
-  // CRITICAL: Latch hardware power hold/lock rails IMMEDIATELY at boot (<1ms)
-  // so battery boot never drops out before Arduino setup() runs!
+  // CRITICAL: Release any deep-sleep hold and latch hardware power rails IMMEDIATELY (<1ms)
+  // so battery boot / timer wake never drops out before Arduino setup() runs!
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)PWR_HOLD);
+  gpio_hold_dis((gpio_num_t)PWR_LOCK);
   gpio_set_direction((gpio_num_t)PWR_HOLD, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t)PWR_HOLD, 1);
   gpio_set_direction((gpio_num_t)PWR_LOCK, GPIO_MODE_OUTPUT);

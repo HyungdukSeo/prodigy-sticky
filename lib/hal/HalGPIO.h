@@ -11,6 +11,7 @@ class HalGPIO {
   HalGPIO() = default;
 
   void begin();
+  void beginLowPowerClockWake();
 
   void update();
   bool isPressed(uint8_t buttonIndex) const;
@@ -25,7 +26,7 @@ class HalGPIO {
   bool consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, int& y1);
 
 
-  void startDeepSleep();
+  void startDeepSleep(uint64_t timerWakeSec = 0);
 
   int getBatteryPercentage() const;
   bool isUsbConnected() const;

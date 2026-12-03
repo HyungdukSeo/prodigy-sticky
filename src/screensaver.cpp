@@ -420,10 +420,10 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
     if (!photoPaths.empty()) {
       r.clearScreen();  // Photo always draws on crisp white paper
       if (drawBmpPhoto(r, photoPaths[photoIndex % (int)photoPaths.size()])) {
-        // Subtle crisp corner pill with time + status
+        // Subtle crisp corner pill with date + status (omit stale HH:MM on photo sleep cover)
         char pill[64];
         if (sleepCover) {
-          snprintf(pill, sizeof(pill), "%s | %s | Sleeping", timeStr, dateStr);
+          snprintf(pill, sizeof(pill), "%s | Sleeping", dateStr);
         } else {
           snprintf(pill, sizeof(pill), "%s | %s | %d%%", timeStr, dateStr, gpio.getBatteryPercentage());
         }
@@ -503,16 +503,21 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
       int iy = cardY + 12;
       if (gConfig.busStopName[0] || gConfig.busArsId[0]) {
         char busLine[96];
-        snprintf(busLine, sizeof(busLine), "Bus Stop: %s %s",
-                 gConfig.busStopName[0] ? gConfig.busStopName : "",
-                 gConfig.busArsId[0] ? gConfig.busArsId : "");
+        if (gConfig.busStopName[0] && koreanFontLoaded()) {
+          snprintf(busLine, sizeof(busLine), "Bus Stop: %s %s",
+                   gConfig.busStopName, gConfig.busArsId);
+        } else if (gConfig.busArsId[0]) {
+          snprintf(busLine, sizeof(busLine), "Bus Stop ARS: #%s", gConfig.busArsId);
+        } else {
+          snprintf(busLine, sizeof(busLine), "Bus Stop: Configured");
+        }
         uiText(r, FONT_UI, cardX + 14, iy, busLine, cardW - 28, tc, EpdFontFamily::BOLD);
         iy += 28;
       }
 
       char netLine[96];
       if (sleepCover) {
-        snprintf(netLine, sizeof(netLine), "Radio OFF (Deep Sleep)  |  Notes: %d saved", notesCount());
+        snprintf(netLine, sizeof(netLine), "Radio OFF (1m RTC Clock)  |  BAT %d%%", bat);
       } else {
         snprintf(netLine, sizeof(netLine), "Tailscale: %s  |  Notes: %d",
                  tailscaleIsConnected() ? tailscaleStatusShort() : "Standby",
@@ -533,7 +538,8 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
 
   // Bottom wake prompt
   const char* footer = sleepCover
-                           ? "Sleeping  -  Press Power button to wake"
+                           ? (bat < 10 ? "Low Battery Sleep  -  Press Power to wake"
+                                       : "1m Auto-Refresh Sleep  -  Press Power to wake")
                            : "Tap screen or press any button to wake";
   int fw = r.getTextWidth(FONT_SMALL, footer);
   r.drawText(FONT_SMALL, (sw - fw) / 2, sh - 30, footer, tc);

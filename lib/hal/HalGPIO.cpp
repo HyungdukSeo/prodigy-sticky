@@ -1,11 +1,38 @@
 #include <HalGPIO.h>
 #include <Preferences.h>
 #include <SPI.h>
+#include <driver/gpio.h>
 #include <esp_sleep.h>
 
 #include "Bq27220.h"
 
+static void releaseDeepSleepHolds() {
+  gpio_deep_sleep_hold_dis();
+  const gpio_num_t pins[] = {
+    static_cast<gpio_num_t>(PWR_HOLD),
+    static_cast<gpio_num_t>(PWR_LOCK),
+    static_cast<gpio_num_t>(EPD_PWR_EN),
+    static_cast<gpio_num_t>(TOUCH_EN),
+    static_cast<gpio_num_t>(TOUCH_RST),
+    static_cast<gpio_num_t>(SD_PWR_EN),
+    static_cast<gpio_num_t>(BUZZER_PIN),
+    static_cast<gpio_num_t>(BTN_PIN_POWER),
+  };
+  for (auto p : pins) {
+    gpio_hold_dis(p);
+  }
+}
+
+static void holdOutputPin(int pin, int level) {
+  gpio_num_t gp = static_cast<gpio_num_t>(pin);
+  gpio_hold_dis(gp);
+  gpio_set_direction(gp, GPIO_MODE_OUTPUT);
+  gpio_set_level(gp, level);
+  gpio_hold_en(gp);
+}
+
 static void holdPowerRails() {
+  releaseDeepSleepHolds();
   pinMode(PWR_HOLD, OUTPUT);
   pinMode(PWR_LOCK, OUTPUT);
   digitalWrite(PWR_HOLD, HIGH);
@@ -39,6 +66,35 @@ void HalGPIO::begin() {
   SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);
 }
 
+void HalGPIO::beginLowPowerClockWake() {
+  releaseDeepSleepHolds();
+  pinMode(PWR_HOLD, OUTPUT);
+  pinMode(PWR_LOCK, OUTPUT);
+  digitalWrite(PWR_HOLD, HIGH);
+  digitalWrite(PWR_LOCK, HIGH);
+
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  pinMode(EPD_CS, OUTPUT);
+  digitalWrite(EPD_CS, HIGH);
+
+  pinMode(EN_BAT_CHG, OUTPUT);
+  digitalWrite(EN_BAT_CHG, LOW);
+
+  pinMode(EPD_PWR_EN, OUTPUT);
+  digitalWrite(EPD_PWR_EN, HIGH);
+
+  // Keep Touch & SD powered OFF for ultra-low-power 1-minute clock tick
+  pinMode(SD_PWR_EN, OUTPUT);
+  digitalWrite(SD_PWR_EN, LOW);
+  pinMode(TOUCH_EN, OUTPUT);
+  digitalWrite(TOUCH_EN, LOW);
+  pinMode(CHARGE_STATE, INPUT);
+
+  Wire1.begin(GAUGE_SDA, GAUGE_SCL, 100000);
+  SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);
+}
+
 void HalGPIO::update() { inputMgr.update(); }
 
 bool HalGPIO::isPressed(uint8_t buttonIndex) const { return inputMgr.isPressed(buttonIndex); }
@@ -62,16 +118,38 @@ bool HalGPIO::consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, i
 }
 
 
-void HalGPIO::startDeepSleep() {
-  while (inputMgr.isPressed(BTN_POWER)) {
-    delay(50);
-    inputMgr.update();
+void HalGPIO::startDeepSleep(uint64_t timerWakeSec) {
+  pinMode(BTN_PIN_POWER, INPUT_PULLUP);
+  while (digitalRead(BTN_PIN_POWER) == LOW) {
+    delay(30);
   }
-  // Cut peripheral power rails to minimize sleep current
-  digitalWrite(TOUCH_EN, LOW);
-  digitalWrite(SD_PWR_EN, LOW);
-  digitalWrite(EPD_PWR_EN, LOW);
-  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BTN_PIN_POWER), 0);
+  delay(50);
+
+  // Official Seeed Sticky deep-sleep pin hold sequence:
+  // Latch board power rails HIGH so RTC timer & memory survive on battery,
+  // while cutting Touch, SD, and Buzzer rails.
+  holdOutputPin(PWR_HOLD, 1);
+  holdOutputPin(PWR_LOCK, 1);
+  holdOutputPin(EPD_PWR_EN, 1);
+  holdOutputPin(TOUCH_EN, 0);
+  holdOutputPin(TOUCH_RST, 0);
+  holdOutputPin(SD_PWR_EN, 0);
+  holdOutputPin(BUZZER_PIN, 0);
+
+  gpio_num_t wakePin = static_cast<gpio_num_t>(BTN_PIN_POWER);
+  gpio_hold_dis(wakePin);
+  gpio_set_direction(wakePin, GPIO_MODE_INPUT);
+  gpio_pullup_en(wakePin);
+  gpio_pulldown_dis(wakePin);
+  gpio_hold_en(wakePin);
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_ext0_wakeup(wakePin, 0);
+  if (timerWakeSec > 0) {
+    esp_sleep_enable_timer_wakeup(timerWakeSec * 1000000ULL);
+  }
+  gpio_deep_sleep_hold_en();
+  delay(30);
   esp_deep_sleep_start();
 }
 
