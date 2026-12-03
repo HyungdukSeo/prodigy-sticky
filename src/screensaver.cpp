@@ -205,7 +205,7 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
     bool needRedraw = false;
     if (minKey != lastClockMinuteKey) {
       lastClockMinuteKey = minKey;
-      pollSht40IfDue(false);
+      pollSht40IfDue(true);
       needRedraw = true;
     }
     if (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::SD_PHOTOS &&
