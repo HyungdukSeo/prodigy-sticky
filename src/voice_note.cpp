@@ -18,6 +18,7 @@
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/ssl.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -323,12 +324,26 @@ static bool runWhisperStt(const std::string& url, const std::string& model,
 
   auto writeAll = [&](const char* data, size_t len) -> bool {
     size_t sent = 0;
+    unsigned long stallStart = millis();
     while (sent < len) {
       size_t chunk = len - sent;
-      if (chunk > 4096) chunk = 4096;
+      if (chunk > 2048) chunk = 2048;
       int w = esp_http_client_write(cli, data + sent, (int)chunk);
-      if (w <= 0) return false;
-      sent += (size_t)w;
+      if (w > 0) {
+        sent += (size_t)w;
+        stallStart = millis();
+      } else if (w == 0 || w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ) {
+        if (millis() - stallStart > 15000) {
+          Serial.printf("[VOICE] Whisper write stall timeout at %u/%u (w=%d)\n",
+                        (unsigned)sent, (unsigned)len, w);
+          return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(15));
+      } else {
+        Serial.printf("[VOICE] Whisper write error w=%d (0x%x) at %u/%u errno=%d\n",
+                      w, (unsigned)(-w), (unsigned)sent, (unsigned)len, errno);
+        return false;
+      }
     }
     return true;
   };
@@ -427,10 +442,26 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
 
   auto writeAll = [&](const char* data, size_t len) -> bool {
     size_t sent = 0;
+    unsigned long stallStart = millis();
     while (sent < len) {
-      int w = esp_http_client_write(cli, data + sent, (int)(len - sent));
-      if (w <= 0) return false;
-      sent += (size_t)w;
+      size_t chunk = len - sent;
+      if (chunk > 2048) chunk = 2048;
+      int w = esp_http_client_write(cli, data + sent, (int)chunk);
+      if (w > 0) {
+        sent += (size_t)w;
+        stallStart = millis();
+      } else if (w == 0 || w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ) {
+        if (millis() - stallStart > 15000) {
+          Serial.printf("[VOICE] Gemini write stall timeout at %u/%u (w=%d)\n",
+                        (unsigned)sent, (unsigned)len, w);
+          return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(15));
+      } else {
+        Serial.printf("[VOICE] Gemini write error w=%d (0x%x) at %u/%u errno=%d\n",
+                      w, (unsigned)(-w), (unsigned)sent, (unsigned)len, errno);
+        return false;
+      }
     }
     return true;
   };

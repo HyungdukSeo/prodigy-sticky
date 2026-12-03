@@ -589,6 +589,12 @@ static void pollSerialCommands() {
         gScreen = AppScreen::VOICE_NOTE;
         gScreenDirty = true;
         Serial.println("[CMD] VOICE_OPEN triggered");
+      } else if (serialCmdBuf == "VOICE_TEST") {
+        Serial.println("[CMD] VOICE_TEST: recording 2s inline for PePe Chat...");
+        gScreen = AppScreen::PEPE_CHAT;
+        voiceNoteStartInlineForChat(false);
+        delay(2000);
+        voiceNoteStopAndTranscribe();
       } else if (serialCmdBuf.startsWith("STT_CFG ")) {
         String rest = serialCmdBuf.substring(8);
         int sp = rest.indexOf(' ');
