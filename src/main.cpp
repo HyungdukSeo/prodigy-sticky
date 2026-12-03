@@ -56,7 +56,6 @@ RTC_DATA_ATTR static uint8_t rtcWakeScreen = 0;
 RTC_DATA_ATTR static uint8_t rtcWakeOrient = 0;
 RTC_DATA_ATTR static uint8_t rtcWakeStyle = 0;
 RTC_DATA_ATTR static bool rtcWakeDark = false;
-RTC_DATA_ATTR static char rtcWakeBusArs[16] = "";
 
 static uint64_t secondsUntilNextMinute() {
   time_t now = time(nullptr);
@@ -346,8 +345,6 @@ static void enterDeepSleepClean() {
   rtcWakeOrient = (uint8_t)gConfig.orientation;
   rtcWakeStyle = gConfig.screensaverStyle;
   rtcWakeDark = gConfig.darkMode;
-  strncpy(rtcWakeBusArs, gConfig.busArsId, sizeof(rtcWakeBusArs) - 1);
-  rtcWakeBusArs[sizeof(rtcWakeBusArs) - 1] = '\0';
 
   terminalDisconnect();
   pepeChatDisconnect();
@@ -651,9 +648,6 @@ static void handleLowPowerClockWake() {
   gConfig.orientation = (Orientation)(rtcWakeOrient <= 3 ? rtcWakeOrient : 0);
   gConfig.screensaverStyle = (rtcWakeStyle <= 2 ? rtcWakeStyle : 0);
   gConfig.darkMode = rtcWakeDark;
-  strncpy(gConfig.busArsId, rtcWakeBusArs, sizeof(gConfig.busArsId) - 1);
-  gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
-  gConfig.busStopName[0] = '\0';  // Keep SD off during low-power tick
 
   gDisplay.begin();
   uiSetupFonts(gRenderer);

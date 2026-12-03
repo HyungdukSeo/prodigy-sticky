@@ -489,35 +489,39 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
     envY += 32;
   }
 
-  // Info Dashboard Card (Clock + Info style)
+  // Info Dashboard Card (Clock + Info style — local live sensors & battery, no stale bus info)
   if (!minimal) {
     int cardX = 24;
     int cardW = sw - 48;
-    int cardH = landscape ? 96 : 168;
+    int cardH = landscape ? 94 : 154;
     int cardY = sh - cardH - 52;
     if (cardY < envY + 12) cardY = envY + 12;
     if (cardY + cardH < sh - 36) {
       r.drawRect(cardX, cardY, cardW, cardH, tc);
       r.drawRect(cardX + 1, cardY + 1, cardW - 2, cardH - 2, tc);
 
-      int iy = cardY + 12;
-      if (gConfig.busStopName[0] || gConfig.busArsId[0]) {
-        char busLine[96];
-        if (gConfig.busStopName[0] && koreanFontLoaded()) {
-          snprintf(busLine, sizeof(busLine), "Bus Stop: %s %s",
-                   gConfig.busStopName, gConfig.busArsId);
-        } else if (gConfig.busArsId[0]) {
-          snprintf(busLine, sizeof(busLine), "Bus Stop ARS: #%s", gConfig.busArsId);
-        } else {
-          snprintf(busLine, sizeof(busLine), "Bus Stop: Configured");
-        }
-        uiText(r, FONT_UI, cardX + 14, iy, busLine, cardW - 28, tc, EpdFontFamily::BOLD);
-        iy += 28;
-      }
+      // Row 1: Live Battery % + visual horizontal gauge bar
+      int iy = cardY + 14;
+      char batLine[48];
+      snprintf(batLine, sizeof(batLine), "Battery  %d%%  (%s)",
+               bat, usbOn ? "USB" : (sleepCover ? "Sleep" : "BAT"));
+      uiText(r, FONT_UI, cardX + 14, iy, batLine, cardW / 2, tc, EpdFontFamily::BOLD);
 
+      int barW = landscape ? 180 : 140;
+      int barH = 16;
+      int barX = cardX + cardW - barW - 20;
+      int barY = iy + 2;
+      r.drawRect(barX, barY, barW, barH, tc);
+      r.drawRect(barX + 1, barY + 1, barW - 2, barH - 2, tc);
+      uiFillRect(r, barX + barW, barY + 4, 4, barH - 8, tc);  // Battery tip
+      int fillW = ((barW - 6) * (bat < 0 ? 0 : (bat > 100 ? 100 : bat))) / 100;
+      if (fillW > 0) uiFillRect(r, barX + 3, barY + 3, fillW, barH - 6, tc);
+      iy += 32;
+
+      // Row 2: Radio / Network status
       char netLine[96];
       if (sleepCover) {
-        snprintf(netLine, sizeof(netLine), "Radio OFF (1m RTC Clock)  |  BAT %d%%", bat);
+        snprintf(netLine, sizeof(netLine), "Radio: OFF (Deep Sleep)  |  Clock: 1m RTC Wake");
       } else {
         snprintf(netLine, sizeof(netLine), "Tailscale: %s  |  Notes: %d",
                  tailscaleIsConnected() ? tailscaleStatusShort() : "Standby",
@@ -526,10 +530,11 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
       uiText(r, FONT_SMALL, cardX + 14, iy, netLine, cardW - 28, tc);
       iy += 24;
 
-      if (!landscape && iy + 24 < cardY + cardH) {
+      // Row 3 (Portrait): Power policy summary
+      if (!landscape && iy + 22 < cardY + cardH) {
         char polLine[96];
-        snprintf(polLine, sizeof(polLine), "Power Policy: %s (%s)",
-                 gConfig.batteryAutoSleep ? "Hybrid (USB=Clock, Bat=Sleep)" : "Always Desk Clock",
+        snprintf(polLine, sizeof(polLine), "Mode: %s (%s)",
+                 gConfig.batteryAutoSleep ? "Hybrid (USB=Desk, Bat=1m Sleep)" : "Always Desk Clock",
                  screensaverTimeoutLabel(gConfig.screensaverMin));
         uiText(r, FONT_SMALL, cardX + 14, iy, polLine, cardW - 28, tc);
       }
