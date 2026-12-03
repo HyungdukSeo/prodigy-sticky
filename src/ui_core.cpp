@@ -60,6 +60,14 @@ void uiSetupFonts(GfxRenderer& r) {
   r.insertFont(FONT_SMALL, u10Family);
 }
 
+static bool hasNonAscii(const char* s) {
+  if (!s) return false;
+  for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+    if (*p >= 0x80) return true;
+  }
+  return false;
+}
+
 void uiText(GfxRenderer& r, int font, int x, int y, const char* text,
             int maxW, bool black, EpdFontFamily::Style style) {
   if (!text || !text[0]) return;
@@ -68,6 +76,10 @@ void uiText(GfxRenderer& r, int font, int x, int y, const char* text,
   if (x < 0 || x >= sw || y < 0 || y >= sh) return;
   if (maxW <= 0) maxW = sw - x - 5;
   if (maxW <= 0) return;
+  if (hasNonAscii(text)) {
+    drawUtf8Mono(r, x, y, text, maxW, black);
+    return;
+  }
   auto clipped = r.truncatedText(font, text, maxW, style);
   if (!clipped.empty()) r.drawText(font, x, y, clipped.c_str(), black, style);
 }
