@@ -82,11 +82,9 @@ uint32_t microlink_get_exit_node(const microlink_t *ml) {
 bool microlink_get_wg_ifname(const microlink_t *ml, char *buf, size_t len) {
     if (!ml || !ml->wg_netif || !buf || len < 4) return false;
     struct netif *nf = (struct netif *)ml->wg_netif;
-    char tmp[NETIF_NAMESIZE] = {0};
-    if (!netif_index_to_name(netif_get_index(nf), tmp)) return false;
-    strncpy(buf, tmp, len - 1);
-    buf[len - 1] = '\0';
-    return buf[0] != '\0';
+    if (!nf->name[0] || !nf->name[1]) return false;
+    int n = snprintf(buf, len, "%c%c%u", nf->name[0], nf->name[1], (unsigned)nf->num);
+    return (n > 0 && (size_t)n < len);
 }
 
 microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,

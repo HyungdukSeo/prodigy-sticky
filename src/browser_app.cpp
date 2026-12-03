@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <net/if.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
 #include <cstring>
@@ -502,7 +503,12 @@ void browserBegin() {
   browserMutex = xSemaphoreCreateMutex();
   browserReqQueue = xQueueCreate(8, sizeof(BrowserReq));
   currentUrl = gConfig.browserHomeUrl;
-  xTaskCreatePinnedToCore(browserNetTask, "browser_net", 12288, nullptr, 2, &browserNetTaskHandle, 0);
+  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+      browserNetTask, "browser_net", 16384, nullptr, 2, &browserNetTaskHandle, 0,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (ok != pdPASS) {
+    xTaskCreatePinnedToCore(browserNetTask, "browser_net", 12288, nullptr, 2, &browserNetTaskHandle, 0);
+  }
 }
 
 void browserOpenUrl(const char* url) {

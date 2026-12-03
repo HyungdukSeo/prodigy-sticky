@@ -7,7 +7,9 @@
 
 #include <Arduino.h>
 #include <libssh2_esp.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
 #include <sys/socket.h>
@@ -29,6 +31,7 @@ static TerminalProfile editDraft;
 
 static constexpr size_t MAX_SCROLLBACK_LINES = 240;
 static SemaphoreHandle_t termMutex = nullptr;
+static SemaphoreHandle_t termStartSem = nullptr;
 static QueueHandle_t txQueue = nullptr;
 static TaskHandle_t termTaskHandle = nullptr;
 static volatile bool sessionRunning = false;
@@ -154,48 +157,78 @@ static void sshKbdInteractiveCb(const char*, int, const char*, int, int num_prom
 
 static int tcpConnectInterruptible(const char* host, uint16_t port,
                                    uint32_t bindLocalVpnIp, const std::string& bindIfName,
-                                   int timeoutSec) {
+                                   int timeoutSec, std::string& outErrDetail) {
+  outErrDetail.clear();
   struct addrinfo hints = {};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
   char portStr[8];
   snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
   struct addrinfo* res = nullptr;
-  if (getaddrinfo(host, portStr, &hints, &res) != 0 || !res) return -1;
+  int gaiRc = getaddrinfo(host, portStr, &hints, &res);
+  if (gaiRc != 0 || !res) {
+    char b[96];
+    snprintf(b, sizeof(b), "DNS/getaddrinfo(%s) failed rc=%d", host, gaiRc);
+    outErrDetail = b;
+    Serial.printf("[TERM] %s\n", b);
+    return -1;
+  }
+
+  char resolvedIpStr[32] = "";
+  if (res->ai_family == AF_INET) {
+    struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
+    inet_ntop(AF_INET, &sin->sin_addr, resolvedIpStr, sizeof(resolvedIpStr));
+  }
+  Serial.printf("[TERM] Resolved %s -> %s:%u (if='%s' vpnIp=0x%08lX)\n",
+                host, resolvedIpStr, (unsigned)port, bindIfName.c_str(),
+                (unsigned long)bindLocalVpnIp);
 
   int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
   if (sock < 0) {
+    char b[64];
+    snprintf(b, sizeof(b), "socket() failed errno=%d", errno);
+    outErrDetail = b;
+    Serial.printf("[TERM] %s\n", b);
     freeaddrinfo(res);
     return -1;
   }
 
-  // Bind socket directly to wg0 (required for Tailscale Exit Node routing!)
+  // Bind socket directly to WG netif (required for Tailscale Exit Node routing!)
   if (!bindIfName.empty()) {
     struct ifreq ifr = {};
     strncpy(ifr.ifr_name, bindIfName.c_str(), sizeof(ifr.ifr_name) - 1);
-    setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr));
+    int brc = setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr));
+    Serial.printf("[TERM] SO_BINDTODEVICE('%s') rc=%d errno=%d\n",
+                  ifr.ifr_name, brc, (brc < 0) ? errno : 0);
   }
   if (bindLocalVpnIp != 0) {
     struct sockaddr_in src = {};
     src.sin_family = AF_INET;
     src.sin_port = 0;
     src.sin_addr.s_addr = htonl(bindLocalVpnIp);
-    bind(sock, (struct sockaddr*)&src, sizeof(src));
+    int brc = bind(sock, (struct sockaddr*)&src, sizeof(src));
+    Serial.printf("[TERM] bind(vpnIp) rc=%d errno=%d\n", brc, (brc < 0) ? errno : 0);
   }
 
   int flags = fcntl(sock, F_GETFL, 0);
   fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
   int rc = connect(sock, res->ai_addr, res->ai_addrlen);
+  int connErrno = errno;
   freeaddrinfo(res);
 
-  if (rc < 0 && errno != EINPROGRESS) {
+  if (rc < 0 && connErrno != EINPROGRESS) {
+    char b[80];
+    snprintf(b, sizeof(b), "connect(%s:%u) immediate err=%d", resolvedIpStr, (unsigned)port, connErrno);
+    outErrDetail = b;
+    Serial.printf("[TERM] %s\n", b);
     close(sock);
     return -1;
   }
   if (rc != 0) {
     int waitedMs = 0;
     bool connected = false;
+    int lastSoErr = ETIMEDOUT;
     while (waitedMs < timeoutSec * 1000 && !stopRequested) {
       fd_set wfds;
       FD_ZERO(&wfds);
@@ -206,19 +239,27 @@ static int tcpConnectInterruptible(const char* host, uint16_t port,
         int soErr = 0;
         socklen_t slen = sizeof(soErr);
         getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &slen);
+        lastSoErr = soErr;
         connected = (soErr == 0);
         break;
       } else if (rc < 0) {
+        lastSoErr = errno;
         break;
       }
       waitedMs += 200;
     }
     if (!connected) {
+      char b[96];
+      snprintf(b, sizeof(b), "connect(%s:%u) failed soErr=%d after %dms",
+               resolvedIpStr, (unsigned)port, lastSoErr, waitedMs);
+      outErrDetail = b;
+      Serial.printf("[TERM] %s\n", b);
       close(sock);
       return -1;
     }
   }
 
+  Serial.printf("[TERM] TCP connected to %s:%u (fd=%d)\n", resolvedIpStr, (unsigned)port, sock);
   fcntl(sock, F_SETFL, flags);
   struct timeval rtv = { .tv_sec = 8, .tv_usec = 0 };
   setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
@@ -293,23 +334,52 @@ static void runSshSession(int sock) {
   }
   libssh2_session_set_timeout(session, 15000);
 
-  if (libssh2_session_handshake(session, sock) != 0) {
-    termAppendLocal("[ERROR] SSH handshake failed");
+  int hsRc = libssh2_session_handshake(session, sock);
+  if (hsRc != 0) {
+    char* errmsg = nullptr;
+    int errmsgLen = 0;
+    int lastErr = libssh2_session_last_error(session, &errmsg, &errmsgLen, 0);
+    char buf[140];
+    snprintf(buf, sizeof(buf), "[ERROR] SSH handshake rc=%d (%d: %s)",
+             hsRc, lastErr, errmsg ? errmsg : "none");
+    Serial.printf("[TERM] %s\n", buf);
+    termAppendLocal(buf);
     libssh2_session_free(session);
     return;
   }
+
+  Serial.printf("[TERM] SSH handshake OK! kex=%s hostkey=%s crypt=%s\n",
+                libssh2_session_methods(session, LIBSSH2_METHOD_KEX) ?: "?",
+                libssh2_session_methods(session, LIBSSH2_METHOD_HOSTKEY) ?: "?",
+                libssh2_session_methods(session, LIBSSH2_METHOD_CRYPT_CS) ?: "?");
 
   setTermStatus("Authenticating...");
   termAppendLocal("[Authenticating user...]");
   gScreenDirty = true;
 
-  kbdPassForCallback = activeProfile.pass;
-  int authRc = libssh2_userauth_password(session, activeProfile.user, activeProfile.pass);
-  if (authRc != 0) {
-    authRc = libssh2_userauth_keyboard_interactive(session, activeProfile.user, &sshKbdInteractiveCb);
+  const char* authList = libssh2_userauth_list(session, activeProfile.user, (unsigned)strlen(activeProfile.user));
+  Serial.printf("[TERM] SSH user='%s' auth_methods='%s'\n",
+                activeProfile.user, authList ? authList : "(null/none)");
+
+  int authRc = 0;
+  if (!libssh2_userauth_authenticated(session)) {
+    kbdPassForCallback = activeProfile.pass;
+    authRc = libssh2_userauth_password(session, activeProfile.user, activeProfile.pass);
+    Serial.printf("[TERM] userauth_password rc=%d\n", authRc);
+    if (authRc != 0) {
+      authRc = libssh2_userauth_keyboard_interactive(session, activeProfile.user, &sshKbdInteractiveCb);
+      Serial.printf("[TERM] userauth_kbdint rc=%d\n", authRc);
+    }
   }
   if (authRc != 0) {
-    termAppendLocal("[ERROR] Auth failed (check ID/Pass)");
+    char* errmsg = nullptr;
+    int errmsgLen = 0;
+    int lastErr = libssh2_session_last_error(session, &errmsg, &errmsgLen, 0);
+    char buf[140];
+    snprintf(buf, sizeof(buf), "[ERROR] Auth failed rc=%d (%s) methods=%s",
+             lastErr, errmsg ? errmsg : "check ID/Pass", authList ? authList : "?");
+    Serial.printf("[TERM] %s\n", buf);
+    termAppendLocal(buf);
     libssh2_session_disconnect(session, "Auth failed");
     libssh2_session_free(session);
     return;
@@ -387,63 +457,89 @@ static void runSshSession(int sock) {
 }
 
 static void termIoTask(void*) {
-  sessionRunning = true;
-  sessionConnected = false;
-  stopRequested = false;
+  for (;;) {
+    xSemaphoreTake(termStartSem, portMAX_DELAY);
+    sessionRunning = true;
+    sessionConnected = false;
+    stopRequested = false;
 
-  // Wake WireGuard tunnel & resolve MagicDNS (or route via active Exit Node!)
-  std::string resolvedHost = activeProfile.host;
-  std::string wgIfName;
-  uint32_t bindVpnIp = 0;
-  if (tailscaleIsConnected()) {
-    setTermStatus("Checking Tailscale...");
-    if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 12000)) {
-      char tsMsg[96];
-      snprintf(tsMsg, sizeof(tsMsg), "[Tailscale %s via %s ready]", resolvedHost.c_str(), wgIfName.c_str());
-      termAppendLocal(tsMsg);
+    Serial.printf("[TERM] Session start: proto=%s host='%s' port=%u user='%s' heap=%u maxBlk=%u psram=%u\n",
+                  activeProfile.proto == TermProto::SSH ? "SSH" : "Telnet",
+                  activeProfile.host, (unsigned)activeProfile.port, activeProfile.user,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+
+    // Wake WireGuard tunnel & resolve MagicDNS (or route via active Exit Node!)
+    std::string resolvedHost = activeProfile.host;
+    std::string wgIfName;
+    uint32_t bindVpnIp = 0;
+    if (tailscaleIsConnected()) {
+      setTermStatus("Checking Tailscale...");
+      if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 12000)) {
+        char tsMsg[96];
+        snprintf(tsMsg, sizeof(tsMsg), "[Tailscale %s via %s ready]", resolvedHost.c_str(), wgIfName.c_str());
+        Serial.printf("[TERM] %s\n", tsMsg);
+        termAppendLocal(tsMsg);
+      } else {
+        Serial.printf("[TERM] Direct Wi-Fi route for '%s' (exitNode=%s)\n",
+                      activeProfile.host, tailscaleGetExitNodeIp().c_str());
+      }
     }
+
+    char intro[96];
+    snprintf(intro, sizeof(intro), "Connecting %s %s:%u...",
+             activeProfile.proto == TermProto::SSH ? "SSH" : "Telnet",
+             resolvedHost.c_str(), (unsigned)activeProfile.port);
+    setTermStatus(intro);
+    termAppendLocal(intro);
+    gScreenDirty = true;
+
+    std::string connErr;
+    int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 12, connErr);
+    if (sock < 0) {
+      setTermStatus("Connect failed");
+      std::string errLine = "[ERROR] TCP failed: " + (connErr.empty() ? std::string("cancelled/unknown") : connErr);
+      termAppendLocal(errLine);
+    } else {
+      if (activeProfile.proto == TermProto::SSH) runSshSession(sock);
+      else runTelnetSession(sock);
+      close(sock);
+    }
+
+    sessionConnected = false;
+    sessionRunning = false;
+    setTermStatus("Disconnected");
+    gScreenDirty = true;
+    Serial.println("[TERM] Session ended");
   }
-
-  char intro[96];
-  snprintf(intro, sizeof(intro), "Connecting %s %s:%u...",
-           activeProfile.proto == TermProto::SSH ? "SSH" : "Telnet",
-           resolvedHost.c_str(), (unsigned)activeProfile.port);
-  setTermStatus(intro);
-  termAppendLocal(intro);
-  gScreenDirty = true;
-
-  int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 12);
-  if (sock < 0) {
-    setTermStatus("Connect failed");
-    termAppendLocal("[ERROR] TCP connect failed (check Wi-Fi/Tailscale/IP)");
-  } else {
-    if (activeProfile.proto == TermProto::SSH) runSshSession(sock);
-    else runTelnetSession(sock);
-    close(sock);
-  }
-
-  sessionConnected = false;
-  sessionRunning = false;
-  setTermStatus("Disconnected");
-  gScreenDirty = true;
-  termTaskHandle = nullptr;
-  vTaskDelete(nullptr);
 }
 
 void terminalBegin() {
   termMutex = xSemaphoreCreateMutex();
+  termStartSem = xSemaphoreCreateBinary();
   txQueue = xQueueCreate(256, sizeof(uint8_t));
+
+  // Persistent worker task in PSRAM (24 KB stack) so internal SRAM fragmentation
+  // when Tailscale is connected can NEVER prevent terminal connections!
+  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+      termIoTask, "term_io", 24576, nullptr, 3, &termTaskHandle, 0,
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (ok != pdPASS) {
+    Serial.println("[TERM] WARN: PSRAM task alloc failed, falling back to internal RAM");
+    xTaskCreatePinnedToCore(termIoTask, "term_io", 12288, nullptr, 3, &termTaskHandle, 0);
+  }
 }
 
 bool terminalIsConnected() { return sessionConnected; }
 void terminalDisconnect() { stopRequested = true; }
 
 static void startSession(const TerminalProfile& prof) {
-  if (termTaskHandle != nullptr || sessionRunning) {
+  if (sessionRunning) {
     stopRequested = true;
     unsigned long t0 = millis();
-    while ((termTaskHandle != nullptr || sessionRunning) && millis() - t0 < 3000) delay(25);
-    if (termTaskHandle != nullptr || sessionRunning) {
+    while (sessionRunning && millis() - t0 < 3000) delay(25);
+    if (sessionRunning) {
       termAppendLocal("[Still closing previous session, try again]");
       gScreenDirty = true;
       return;
@@ -457,11 +553,50 @@ static void startSession(const TerminalProfile& prof) {
   ansiState = AnsiState::NORMAL;
   pendingCr = false;
   scrollOffset = 0;
+  termStatus = "Starting...";
   xSemaphoreGive(termMutex);
 
   gScreen = AppScreen::TERMINAL_SESSION;
   gScreenDirty = true;
-  xTaskCreatePinnedToCore(termIoTask, "term_io", 16384, nullptr, 3, &termTaskHandle, 0);
+  if (termTaskHandle == nullptr || termStartSem == nullptr) {
+    Serial.println("[TERM] ERROR: worker task not initialized!");
+    termAppendLocal("[ERROR] Terminal worker unavailable");
+    return;
+  }
+  xSemaphoreGive(termStartSem);
+}
+
+void terminalDumpDebug() {
+  Serial.printf("[TERM_DBG] running=%d connected=%d status='%s' task=%p\n",
+                sessionRunning ? 1 : 0, sessionConnected ? 1 : 0,
+                termStatus.c_str(), (void*)termTaskHandle);
+  for (int i = 0; i < MAX_TERMINAL_PROFILES; i++) {
+    const auto& p = gConfig.terminals[i];
+    if (p.used) {
+      Serial.printf("[TERM_DBG] slot %d: [%s] name='%s' host='%s' port=%u user='%s' passLen=%u\n",
+                    i + 1, p.proto == TermProto::SSH ? "SSH" : "TEL",
+                    p.name, p.host, (unsigned)p.port, p.user, (unsigned)strlen(p.pass));
+    }
+  }
+  if (termMutex) {
+    xSemaphoreTake(termMutex, portMAX_DELAY);
+    int start = (termLines.size() > 15) ? (int)termLines.size() - 15 : 0;
+    for (int i = start; i < (int)termLines.size(); i++) {
+      Serial.printf("[TERM_LINE %d] %s\n", i, termLines[i].c_str());
+    }
+    xSemaphoreGive(termMutex);
+  }
+}
+
+void terminalTestConnectSlot(int slotOneBased) {
+  int idx = slotOneBased - 1;
+  if (idx < 0 || idx >= MAX_TERMINAL_PROFILES || !gConfig.terminals[idx].used || !gConfig.terminals[idx].host[0]) {
+    Serial.printf("[TERM_DBG] Invalid or empty slot %d\n", slotOneBased);
+    return;
+  }
+  Serial.printf("[TERM_DBG] Triggering connect for slot %d (%s:%u)\n",
+                slotOneBased, gConfig.terminals[idx].host, (unsigned)gConfig.terminals[idx].port);
+  startSession(gConfig.terminals[idx]);
 }
 
 void terminalLoop() {

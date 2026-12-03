@@ -231,15 +231,31 @@ static void pollSerialCommands() {
         Serial.printf("[CMD] REMOUNT_SD=%s\n", ok ? "OK" : "FAILED");
         gScreenDirty = true;
       } else if (serialCmdBuf == "SYS_INFO") {
-        Serial.printf("[CMD] VER=%s FREE_HEAP=%u FREE_PSRAM=%u BAT=%d%% WIFI=%d TS=%d BLE=%d SD=%d\n",
+        Serial.printf("[CMD] VER=%s FREE_HEAP=%u MAX_BLK=%u FREE_PSRAM=%u BAT=%d%% WIFI=%d TS=%d TS_IP=%s EXIT=%s BLE=%d SD=%d\n",
                       PRODIGY_VERSION,
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                       gGpio.getBatteryPercentage(),
                       WiFi.status() == WL_CONNECTED ? 1 : 0,
                       tailscaleIsConnected() ? 1 : 0,
+                      tailscaleStatusShort(),
+                      tailscaleGetExitNodeIp().c_str(),
                       bleIsConnected() ? 1 : 0,
                       storageIsSdReady() ? 1 : 0);
+      } else if (serialCmdBuf == "TS_START") {
+        Serial.println("[CMD] Starting Tailscale...");
+        tailscaleStart();
+      } else if (serialCmdBuf == "TS_STOP") {
+        Serial.println("[CMD] Stopping Tailscale...");
+        tailscaleStop();
+      } else if (serialCmdBuf == "TERM_INFO") {
+        terminalDumpDebug();
+      } else if (serialCmdBuf.startsWith("TERM_TEST")) {
+        int slot = 1;
+        if (serialCmdBuf.length() > 9) slot = serialCmdBuf.substring(9).toInt();
+        if (slot < 1) slot = 1;
+        terminalTestConnectSlot(slot);
       }
       serialCmdBuf = "";
     } else if (serialCmdBuf.length() < 64) {

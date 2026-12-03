@@ -343,10 +343,23 @@ typedef struct {
 
 static void wg_netif_bring_up_in_tcpip(void *arg) {
     wg_netif_up_ctx_t *ctx = (wg_netif_up_ctx_t *)arg;
+    /* Assign a guaranteed-unique netif->num so netif_get_index(wg) never collides
+     * with lo0/st0 (required for SO_BINDTODEVICE / tcp_bind_netif / Exit Node). */
+    u8_t next_num = 1;
+    struct netif *it;
+    NETIF_FOREACH(it) {
+        if (it->num >= next_num) {
+            next_num = (u8_t)(it->num + 1);
+        }
+    }
+    ctx->netif->num = next_num;
     ctx->netif->next = netif_list;
     netif_list = ctx->netif;
     netif_set_up(ctx->netif);
     netif_set_link_up(ctx->netif);
+    ESP_LOGI(TAG, "WG netif registered as %c%c%u (index=%u)",
+             ctx->netif->name[0], ctx->netif->name[1],
+             (unsigned)ctx->netif->num, (unsigned)netif_get_index(ctx->netif));
 #if IP_NAPT
     /* lwIP translates forwarded packets whose *input* netif has NAPT on:
      * tailnet traffic for an advertised route leaves the LAN interface
@@ -1363,7 +1376,9 @@ static void cmm_sweep_step(microlink_t *ml) {
 
 esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
     if (!ml || !ml->peer_update_queue) return ESP_ERR_INVALID_STATE;
-    if (action != ML_PEER_REQ_HANDSHAKE && action != ML_PEER_REQ_CMM_ALL) {
+    if (action != ML_PEER_REQ_HANDSHAKE &&
+        action != ML_PEER_REQ_CMM_ALL &&
+        action != ML_PEER_REQ_SET_EXIT_NODE) {
         return ESP_ERR_INVALID_ARG;
     }
     ml_peer_update_t *req = ml_psram_calloc(1, sizeof(ml_peer_update_t));
