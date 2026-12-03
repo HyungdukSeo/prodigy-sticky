@@ -3,6 +3,7 @@
 #include "storage_mgr.h"
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
+#include "terminal_app.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -609,6 +610,33 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
 
   if (method == "GET" && (path == "/" || path == "/index.html")) {
     sendHttpResponse(clientFd, 200, "OK", "text/html; charset=utf-8", OTA_WEB_HTML, strlen(OTA_WEB_HTML));
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "GET" && path == "/debug") {
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "free_heap", (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "max_blk", (double)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "free_psram", (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(root, "bat", gGpio.getBatteryPercentage());
+    cJSON_AddStringToObject(root, "wifi_ip", wifiMgrIsConnected() ? WiFi.localIP().toString().c_str() : "");
+    cJSON_AddStringToObject(root, "ts_ip", tailscaleIsConnected() ? tailscaleStatusShort() : "");
+    cJSON_AddStringToObject(root, "exit_node", tailscaleGetExitNodeIp().c_str());
+
+    std::string tStat;
+    std::vector<std::string> tLines;
+    terminalGetDebugSnapshot(tStat, tLines);
+    cJSON_AddStringToObject(root, "term_status", tStat.c_str());
+    cJSON* arr = cJSON_CreateArray();
+    for (const auto& l : tLines) cJSON_AddItemToArray(arr, cJSON_CreateString(l.c_str()));
+    cJSON_AddItemToObject(root, "term_lines", arr);
+
+    char* printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    std::string js = printed ? printed : "{}";
+    if (printed) free(printed);
+    sendHttpResponse(clientFd, 200, "OK", "application/json", js.c_str(), js.size());
     closeClientClean(false);
     return;
   }

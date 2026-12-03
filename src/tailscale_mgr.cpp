@@ -220,6 +220,16 @@ bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
 
   // Case 2: Exit Node active -> route external / remote-LAN traffic through Exit Node!
   uint32_t exitIp = microlink_get_exit_node(mlHandle);
+  if (exitIp == 0 && gConfig.tailscaleExitNode[0]) {
+    // Saved Exit Node wasn't applied yet (e.g. right after connect) -> attach it right now!
+    uint32_t eip = microlink_parse_ip(gConfig.tailscaleExitNode);
+    if (eip != 0) {
+      microlink_set_exit_node(mlHandle, eip);
+      exitNodeApplied = true;
+      exitIp = eip;
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+  }
   if (exitIp != 0) {
     // Keep exact local Wi-Fi LAN subnet accessible directly
     if (destIp != 0 && isLocalWifiSubnet(destIp)) {
@@ -229,8 +239,11 @@ bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
     outWgIfName = ifname;
     char exitStr[24];
     microlink_ip_to_str(exitIp, exitStr);
+    // Re-assert allowed_ip 0.0.0.0/0 on the exit node before waking handshake
+    microlink_set_exit_node(mlHandle, exitIp);
     Serial.printf("[TS] Routing %s via Exit Node %s (%s)...\n", hostOrIp, exitStr, ifname);
-    microlink_ensure_peer_up(mlHandle, exitIp, timeoutMs);
+    esp_err_t er = microlink_ensure_peer_up(mlHandle, exitIp, timeoutMs);
+    Serial.printf("[TS] Exit Node %s ensure_peer_up rc=%d\n", exitStr, (int)er);
     return true;
   }
 

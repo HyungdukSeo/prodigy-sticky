@@ -155,41 +155,68 @@ static void sshKbdInteractiveCb(const char*, int, const char*, int, int num_prom
   }
 }
 
+static void* sshPsramAlloc(size_t count, void**) {
+  void* p = heap_caps_malloc(count, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : malloc(count);
+}
+static void sshPsramFree(void* ptr, void**) {
+  free(ptr);
+}
+static void* sshPsramRealloc(void* ptr, size_t count, void**) {
+  void* p = heap_caps_realloc(ptr, count, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : realloc(ptr, count);
+}
+
 static int tcpConnectInterruptible(const char* host, uint16_t port,
                                    uint32_t bindLocalVpnIp, const std::string& bindIfName,
                                    int timeoutSec, std::string& outErrDetail) {
   outErrDetail.clear();
-  struct addrinfo hints = {};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_STREAM;
-  char portStr[8];
-  snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+  struct sockaddr_in directAddr = {};
   struct addrinfo* res = nullptr;
-  int gaiRc = getaddrinfo(host, portStr, &hints, &res);
-  if (gaiRc != 0 || !res) {
-    char b[96];
-    snprintf(b, sizeof(b), "DNS/getaddrinfo(%s) failed rc=%d", host, gaiRc);
-    outErrDetail = b;
-    Serial.printf("[TERM] %s\n", b);
-    return -1;
+  struct sockaddr* targetAddr = nullptr;
+  socklen_t targetLen = 0;
+  char resolvedIpStr[32] = "";
+
+  // Fast path: numeric IPv4 address bypasses DNS/getaddrinfo completely
+  if (inet_pton(AF_INET, host, &directAddr.sin_addr) == 1) {
+    directAddr.sin_family = AF_INET;
+    directAddr.sin_port = htons(port);
+    targetAddr = (struct sockaddr*)&directAddr;
+    targetLen = sizeof(directAddr);
+    strncpy(resolvedIpStr, host, sizeof(resolvedIpStr) - 1);
+  } else {
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char portStr[8];
+    snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+    int gaiRc = getaddrinfo(host, portStr, &hints, &res);
+    if (gaiRc != 0 || !res) {
+      char b[96];
+      snprintf(b, sizeof(b), "DNS/getaddrinfo(%s) failed rc=%d", host, gaiRc);
+      outErrDetail = b;
+      Serial.printf("[TERM] %s\n", b);
+      return -1;
+    }
+    targetAddr = res->ai_addr;
+    targetLen = res->ai_addrlen;
+    if (res->ai_family == AF_INET) {
+      struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
+      inet_ntop(AF_INET, &sin->sin_addr, resolvedIpStr, sizeof(resolvedIpStr));
+    }
   }
 
-  char resolvedIpStr[32] = "";
-  if (res->ai_family == AF_INET) {
-    struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
-    inet_ntop(AF_INET, &sin->sin_addr, resolvedIpStr, sizeof(resolvedIpStr));
-  }
   Serial.printf("[TERM] Resolved %s -> %s:%u (if='%s' vpnIp=0x%08lX)\n",
                 host, resolvedIpStr, (unsigned)port, bindIfName.c_str(),
                 (unsigned long)bindLocalVpnIp);
 
-  int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (sock < 0) {
     char b[64];
     snprintf(b, sizeof(b), "socket() failed errno=%d", errno);
     outErrDetail = b;
     Serial.printf("[TERM] %s\n", b);
-    freeaddrinfo(res);
+    if (res) freeaddrinfo(res);
     return -1;
   }
 
@@ -213,9 +240,9 @@ static int tcpConnectInterruptible(const char* host, uint16_t port,
   int flags = fcntl(sock, F_GETFL, 0);
   fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
-  int rc = connect(sock, res->ai_addr, res->ai_addrlen);
+  int rc = connect(sock, targetAddr, targetLen);
   int connErrno = errno;
-  freeaddrinfo(res);
+  if (res) freeaddrinfo(res);
 
   if (rc < 0 && connErrno != EINPROGRESS) {
     char b[80];
@@ -327,12 +354,14 @@ static void runSshSession(int sock) {
   termAppendLocal("[SSH2 handshake...]");
   gScreenDirty = true;
 
-  LIBSSH2_SESSION* session = libssh2_session_init();
+  // Allocate 100% of libssh2 session/KEX/channel buffers in 8MB PSRAM so internal SRAM
+  // stays free for Wi-Fi + Tailscale + PePe Chat!
+  LIBSSH2_SESSION* session = libssh2_session_init_ex(sshPsramAlloc, sshPsramFree, sshPsramRealloc, nullptr);
   if (!session) {
     termAppendLocal("[ERROR] libssh2_session_init failed");
     return;
   }
-  libssh2_session_set_timeout(session, 15000);
+  libssh2_session_set_timeout(session, 20000);
 
   int hsRc = libssh2_session_handshake(session, sock);
   if (hsRc != 0) {
@@ -476,7 +505,7 @@ static void termIoTask(void*) {
     uint32_t bindVpnIp = 0;
     if (tailscaleIsConnected()) {
       setTermStatus("Checking Tailscale...");
-      if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 12000)) {
+      if (tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 15000)) {
         char tsMsg[96];
         snprintf(tsMsg, sizeof(tsMsg), "[Tailscale %s via %s ready]", resolvedHost.c_str(), wgIfName.c_str());
         Serial.printf("[TERM] %s\n", tsMsg);
@@ -496,7 +525,13 @@ static void termIoTask(void*) {
     gScreenDirty = true;
 
     std::string connErr;
-    int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 12, connErr);
+    int sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 15, connErr);
+    if (sock < 0 && !stopRequested && !wgIfName.empty()) {
+      // One automatic retry after re-poking WireGuard tunnel (helps on mobile hotspot / DERP)
+      termAppendLocal("[Retrying via Tailscale...]");
+      tailscaleEnsurePeer(activeProfile.host, resolvedHost, bindVpnIp, wgIfName, 8000);
+      sock = stopRequested ? -1 : tcpConnectInterruptible(resolvedHost.c_str(), activeProfile.port, bindVpnIp, wgIfName, 12, connErr);
+    }
     if (sock < 0) {
       setTermStatus("Connect failed");
       std::string errLine = "[ERROR] TCP failed: " + (connErr.empty() ? std::string("cancelled/unknown") : connErr);
@@ -586,6 +621,18 @@ void terminalDumpDebug() {
     }
     xSemaphoreGive(termMutex);
   }
+}
+
+void terminalGetDebugSnapshot(std::string& outStatus, std::vector<std::string>& outLines) {
+  outLines.clear();
+  if (!termMutex) return;
+  xSemaphoreTake(termMutex, portMAX_DELAY);
+  outStatus = termStatus;
+  int start = (termLines.size() > 15) ? (int)termLines.size() - 15 : 0;
+  for (int i = start; i < (int)termLines.size(); i++) {
+    outLines.push_back(termLines[i]);
+  }
+  xSemaphoreGive(termMutex);
 }
 
 void terminalTestConnectSlot(int slotOneBased) {

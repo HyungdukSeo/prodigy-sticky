@@ -12,9 +12,10 @@ void terminalDisconnect();
 // Open editor pre-filled for a Tailscale peer or quick host
 void terminalQuickConnect(const char* host, const char* label);
 
-// USB serial diagnostics
+// USB serial / HTTP diagnostics
 void terminalDumpDebug();
 void terminalTestConnectSlot(int slotOneBased);
+void terminalGetDebugSnapshot(std::string& outStatus, std::vector<std::string>& outLines);
 
 void drawTerminalListScreen(GfxRenderer& r, HalGPIO& gpio);
 void handleTerminalListTap(GfxRenderer& r, int x, int y);
