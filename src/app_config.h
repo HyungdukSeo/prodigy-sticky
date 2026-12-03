@@ -1,0 +1,143 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+// --- Version ---
+#define PRODIGY_VERSION "1.0.0"
+
+// --- App Screens ---
+enum class AppScreen : uint8_t {
+  HOME = 0,
+  TERMINAL_LIST,
+  TERMINAL_EDIT,
+  TERMINAL_SESSION,
+  BROWSER,
+  TAILSCALE,
+  WIFI,
+  BLUETOOTH,
+  SD_APPS,
+  SETTINGS
+};
+
+// --- Display Orientation (maps to GfxRenderer::Orientation) ---
+enum class Orientation : uint8_t {
+  PORTRAIT = 0,
+  LANDSCAPE_CW = 1,
+  PORTRAIT_INV = 2,
+  LANDSCAPE_CCW = 3
+};
+
+// --- Terminal Protocol ---
+enum class TermProto : uint8_t {
+  SSH = 0,
+  TELNET = 1
+};
+
+static constexpr int MAX_TERMINAL_PROFILES = 10;
+static constexpr int MAX_WIFI_PROFILES = 8;
+static constexpr int MAX_BOOKMARKS = 12;
+
+struct TerminalProfile {
+  bool used = false;
+  char name[32] = "";
+  TermProto proto = TermProto::SSH;
+  char host[64] = "";
+  uint16_t port = 22;
+  char user[32] = "";
+  char pass[64] = "";
+};
+
+struct WifiProfile {
+  char ssid[33] = "";
+  char pass[65] = "";
+};
+
+struct BookmarkItem {
+  char title[32] = "";
+  char url[192] = "";
+};
+
+struct ProdigyConfig {
+  // UI prefs
+  Orientation orientation = Orientation::PORTRAIT;
+  bool gyroAuto = true;
+  bool darkMode = false;
+
+  // Wi-Fi
+  std::vector<WifiProfile> wifiList;
+  char lastWifiSsid[33] = "";
+
+  // Tailscale (MicroLink)
+  char tailscaleAuthKey[128] = "";
+  char tailscaleHostname[32] = "prodigy-sticky";
+  bool tailscaleAutoConnect = false;
+
+  // Browser & Companion Bridge (for Web AI Chat / JS SPA)
+  char companionUrl[160] = "http://100.64.0.1:8765";
+  char browserHomeUrl[192] = "http://100.64.0.1:3000";
+  bool browserRemoteMode = true;  // true = Remote Chromium Companion, false = Lite HTML
+  std::vector<BookmarkItem> bookmarks;
+
+  // Terminal profiles (up to 10)
+  TerminalProfile terminals[MAX_TERMINAL_PROFILES];
+
+  // Reserved for Phase 2 AI button (GPIO4) provider hookup
+  char aiProvider[16] = "claude";  // "claude" | "gemini"
+};
+
+// --- Unified Key Event (BLE Keyboard + OSK + Physical Buttons) ---
+struct KeyEvent {
+  uint8_t hidCode = 0;    // USB HID usage code (0 if ASCII-only from OSK)
+  uint8_t modifiers = 0;  // HID modifier bitmap
+  char ascii = 0;         // Resolved printable ASCII or control char (0 if special key)
+  bool pressed = true;
+};
+
+// --- Font IDs ---
+#define FONT_LARGE   (-1422711852)  // notosans 16
+#define FONT_BODY    (-1014561631)  // notosans 14
+#define FONT_UI      (-1559651934)  // notosans 12
+#define FONT_SMALL   (-1246724383)  // ubuntu 10
+
+// --- HID Keycodes ---
+static constexpr uint8_t HID_KEY_A          = 0x04;
+static constexpr uint8_t HID_KEY_Z          = 0x1D;
+static constexpr uint8_t HID_KEY_1          = 0x1E;
+static constexpr uint8_t HID_KEY_0          = 0x27;
+static constexpr uint8_t HID_KEY_ENTER      = 0x28;
+static constexpr uint8_t HID_KEY_ESCAPE     = 0x29;
+static constexpr uint8_t HID_KEY_BACKSPACE  = 0x2A;
+static constexpr uint8_t HID_KEY_TAB        = 0x2B;
+static constexpr uint8_t HID_KEY_SPACE      = 0x2C;
+static constexpr uint8_t HID_KEY_DELETE     = 0x4C;
+static constexpr uint8_t HID_KEY_HOME       = 0x4A;
+static constexpr uint8_t HID_KEY_PGUP       = 0x4B;
+static constexpr uint8_t HID_KEY_END        = 0x4D;
+static constexpr uint8_t HID_KEY_PGDN       = 0x4E;
+static constexpr uint8_t HID_KEY_RIGHT      = 0x4F;
+static constexpr uint8_t HID_KEY_LEFT       = 0x50;
+static constexpr uint8_t HID_KEY_DOWN       = 0x51;
+static constexpr uint8_t HID_KEY_UP         = 0x52;
+
+// --- HID Modifier Masks ---
+static constexpr uint8_t MOD_CTRL_LEFT   = 0x01;
+static constexpr uint8_t MOD_SHIFT_LEFT  = 0x02;
+static constexpr uint8_t MOD_ALT_LEFT    = 0x04;
+static constexpr uint8_t MOD_GUI_LEFT    = 0x08;
+static constexpr uint8_t MOD_CTRL_RIGHT  = 0x10;
+static constexpr uint8_t MOD_SHIFT_RIGHT = 0x20;
+static constexpr uint8_t MOD_ALT_RIGHT   = 0x40;
+static constexpr uint8_t MOD_GUI_RIGHT   = 0x80;
+
+inline bool isCtrl(uint8_t mod)  { return (mod & MOD_CTRL_LEFT)  || (mod & MOD_CTRL_RIGHT); }
+inline bool isShift(uint8_t mod) { return (mod & MOD_SHIFT_LEFT) || (mod & MOD_SHIFT_RIGHT); }
+inline bool isAlt(uint8_t mod)   { return (mod & MOD_ALT_LEFT)   || (mod & MOD_ALT_RIGHT); }
+
+// --- Global shared state ---
+extern ProdigyConfig gConfig;
+extern AppScreen gScreen;
+extern bool gScreenDirty;
+extern bool gForceFullRefresh;

@@ -1,0 +1,529 @@
+#include "ui_core.h"
+#include "osk.h"
+#include "rtc_clock.h"
+#include "storage_mgr.h"
+#include "korean_font.h"
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <qrcode.h>
+#include <EpdFont.h>
+#include <EpdFontFamily.h>
+
+// Built-in EpdFont bitmaps
+#include <builtinFonts/notosans_16_regular.h>
+#include <builtinFonts/notosans_16_bold.h>
+#include <builtinFonts/notosans_14_regular.h>
+#include <builtinFonts/notosans_14_bold.h>
+#include <builtinFonts/notosans_12_regular.h>
+#include <builtinFonts/notosans_12_bold.h>
+#include <builtinFonts/ubuntu_10_regular.h>
+#include <builtinFonts/ubuntu_10_bold.h>
+
+static EpdFont ns16Regular(&notosans_16_regular);
+static EpdFont ns16Bold(&notosans_16_bold);
+static EpdFontFamily ns16Family(&ns16Regular, &ns16Bold);
+
+static EpdFont ns14Regular(&notosans_14_regular);
+static EpdFont ns14Bold(&notosans_14_bold);
+static EpdFontFamily ns14Family(&ns14Regular, &ns14Bold);
+
+static EpdFont ns12Regular(&notosans_12_regular);
+static EpdFont ns12Bold(&notosans_12_bold);
+static EpdFontFamily ns12Family(&ns12Regular, &ns12Bold);
+
+static EpdFont u10Regular(&ubuntu_10_regular);
+static EpdFont u10Bold(&ubuntu_10_bold);
+static EpdFontFamily u10Family(&u10Regular, &u10Bold);
+
+// Forward status queries implemented by other modules
+extern bool bleIsConnected();
+extern bool tailscaleIsConnected();
+extern const char* tailscaleStatusShort();
+extern void applyOrientation(Orientation o);
+
+static int homeSel = 0;
+static int settingsSel = 0;
+static bool sdFormatConfirm = false;
+
+void uiSetupFonts(GfxRenderer& r) {
+  r.insertFont(FONT_LARGE, ns16Family);
+  r.insertFont(FONT_BODY, ns14Family);
+  r.insertFont(FONT_UI, ns12Family);
+  r.insertFont(FONT_SMALL, u10Family);
+}
+
+void uiText(GfxRenderer& r, int font, int x, int y, const char* text,
+            int maxW, bool black, EpdFontFamily::Style style) {
+  if (!text || !text[0]) return;
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  if (x < 0 || x >= sw || y < 0 || y >= sh) return;
+  if (maxW <= 0) maxW = sw - x - 5;
+  if (maxW <= 0) return;
+  auto clipped = r.truncatedText(font, text, maxW, style);
+  if (!clipped.empty()) r.drawText(font, x, y, clipped.c_str(), black, style);
+}
+
+void uiRightText(GfxRenderer& r, int font, int rightEdge, int y, const char* text,
+                 bool black, EpdFontFamily::Style style) {
+  if (!text || !text[0]) return;
+  int tw = r.getTextWidth(font, text, style);
+  if (tw <= 0) tw = 24;
+  int x = rightEdge - tw;
+  if (x < 4) x = 4;
+  uiText(r, font, x, y, text, rightEdge - x, black, style);
+}
+
+void uiLine(GfxRenderer& r, int x1, int y1, int x2, int y2, bool state) {
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  r.drawLine(clamp(x1, 0, sw - 1), clamp(y1, 0, sh - 1),
+             clamp(x2, 0, sw - 1), clamp(y2, 0, sh - 1), state);
+}
+
+void uiFillRect(GfxRenderer& r, int x, int y, int w, int h, bool state) {
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > sw) w = sw - x;
+  if (y + h > sh) h = sh - y;
+  if (w > 0 && h > 0) r.fillRect(x, y, w, h, state);
+}
+
+int uiCenterY(GfxRenderer& r, int font, int rowTop, int rowH) {
+  int h = r.getTextHeight(font);
+  if (h < 10) h = 14;
+  int y = rowTop + (rowH - h) / 2;
+  return y < rowTop ? rowTop : y;
+}
+
+void uiButton(GfxRenderer& r, int x, int y, int w, int h, const char* label, bool inverted) {
+  const bool tc = !gConfig.darkMode;
+  if (inverted) {
+    uiFillRect(r, x, y, w, h, tc);
+  } else {
+    uiFillRect(r, x, y, w, h, !tc);
+    r.drawRect(x, y, w, h, tc);
+  }
+  int tw = r.getTextWidth(FONT_SMALL, label);
+  int tx = x + (w - tw) / 2;
+  if (tx < x + 3) tx = x + 3;
+  uiText(r, FONT_SMALL, tx, uiCenterY(r, FONT_SMALL, y, h), label, w - 6, inverted ? !tc : tc);
+}
+
+void uiDrawStatusBar(GfxRenderer& r, HalGPIO& gpio, const char* pageTitle) {
+  const int sw = r.getScreenWidth();
+  const bool tc = !gConfig.darkMode;
+
+  uiText(r, FONT_SMALL, 10, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H),
+         pageTitle ? pageTitle : "Prodigy Sticky", sw / 2 - 10, tc, EpdFontFamily::BOLD);
+
+  // Right-side status badges: [WiFi] [TS] [KB] [HH:MM] [BAT%]
+  char status[64];
+  char hhmm[8];
+  rtcFormatHHMM(hhmm, sizeof(hhmm));
+  int bat = gpio.getBatteryPercentage();
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+
+  snprintf(status, sizeof(status), "%s%s%s%s %d%%",
+           wifiOk ? "WF " : "-- ",
+           tailscaleIsConnected() ? "TS " : "",
+           bleIsConnected() ? "KB " : "",
+           hhmm, bat);
+  uiRightText(r, FONT_SMALL, sw - 8, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H), status, tc);
+  uiLine(r, 0, STATUS_BAR_H - 1, sw - 1, STATUS_BAR_H - 1, tc);
+}
+
+void uiDrawBottomBar(GfxRenderer& r, const char* b0, const char* b1, const char* b2, const char* b3) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+  const int y = sh - BOTTOM_BAR_H;
+
+  uiFillRect(r, 0, y, sw, BOTTOM_BAR_H, !tc);
+  uiLine(r, 0, y, sw - 1, y, tc);
+  const char* labels[4] = { b0, b1, b2, b3 };
+  const int slotW = sw / 4;
+  for (int i = 0; i < 4; i++) {
+    int x0 = i * slotW;
+    if (i > 0) uiLine(r, x0, y + 6, x0, sh - 6, tc);
+    if (labels[i] && labels[i][0]) {
+      int tw = r.getTextWidth(FONT_SMALL, labels[i]);
+      int tx = x0 + (slotW - tw) / 2;
+      if (tx < x0 + 4) tx = x0 + 4;
+      uiText(r, FONT_SMALL, tx, uiCenterY(r, FONT_SMALL, y, BOTTOM_BAR_H), labels[i], slotW - 8, tc);
+    }
+  }
+}
+
+int uiHitBottomBar(GfxRenderer& r, int x, int y) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  if (y < sh - BOTTOM_BAR_H) return -1;
+  int idx = x * 4 / sw;
+  if (idx < 0) idx = 0;
+  if (idx > 3) idx = 3;
+  return idx;
+}
+
+static GfxRenderer* qrTargetRenderer = nullptr;
+static int qrTargetCx = 0;
+static int qrTargetYTop = 0;
+static int qrTargetMaxSize = 200;
+
+static void qrDisplayCallback(esp_qrcode_handle_t qrcode) {
+  if (!qrTargetRenderer || !qrcode) return;
+  int size = esp_qrcode_get_size(qrcode);
+  int quiet = 2;
+  int modules = size + quiet * 2;
+  int scale = qrTargetMaxSize / modules;
+  if (scale < 2) scale = 2;
+  int totalPx = modules * scale;
+  int x0 = qrTargetCx - totalPx / 2;
+  int y0 = qrTargetYTop;
+
+  // Always draw dark modules on white background for reliable phone scanning
+  uiFillRect(*qrTargetRenderer, x0, y0, totalPx, totalPx, false);
+  for (int my = 0; my < size; my++) {
+    for (int mx = 0; mx < size; mx++) {
+      if (esp_qrcode_get_module(qrcode, mx, my)) {
+        uiFillRect(*qrTargetRenderer, x0 + (mx + quiet) * scale, y0 + (my + quiet) * scale, scale, scale, true);
+      }
+    }
+  }
+}
+
+void uiDrawQrCode(GfxRenderer& r, const char* data, int cx, int yTop, int maxSize) {
+  if (!data || !data[0]) return;
+  qrTargetRenderer = &r;
+  qrTargetCx = cx;
+  qrTargetYTop = yTop;
+  qrTargetMaxSize = maxSize;
+  esp_qrcode_config_t cfg = ESP_QRCODE_CONFIG_DEFAULT();
+  cfg.display_func = qrDisplayCallback;
+  cfg.max_qrcode_version = 10;
+  cfg.qrcode_ecc_level = ESP_QRCODE_ECC_LOW;
+  esp_qrcode_generate(&cfg, data);
+  qrTargetRenderer = nullptr;
+}
+
+// ===========================================================================
+// HOME SCREEN (8-App Touch Icon Grid)
+// ===========================================================================
+
+struct HomeAppDef {
+  const char* title;
+  const char* subtitle;
+  AppScreen target;
+};
+
+static const HomeAppDef HOME_APPS[8] = {
+  { "Terminal",  "SSH2 / Telnet (10)",  AppScreen::TERMINAL_LIST },
+  { "Browser",   "Web AI Chat / Lite",  AppScreen::BROWSER },
+  { "Tailscale", "VPN & Device Auth",   AppScreen::TAILSCALE },
+  { "Wi-Fi",     "AP Scan & Connect",   AppScreen::WIFI },
+  { "Bluetooth", "BLE Keyboard Host",   AppScreen::BLUETOOTH },
+  { "SD Apps",   "16GB Sideload OTA",   AppScreen::SD_APPS },
+  { "Rotate",    "Flip / Gyro Toggle",  AppScreen::HOME },
+  { "Settings",  "System & Prefs",      AppScreen::SETTINGS },
+};
+
+static void homeGridMetrics(GfxRenderer& r, int& cols, int& rows, int& gx, int& gy, int& cw, int& ch) {
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  bool landscape = (sw > sh);
+  cols = landscape ? 4 : 2;
+  rows = landscape ? 2 : 4;
+  int pad = 14;
+  gx = pad;
+  gy = STATUS_BAR_H + 14;
+  int availW = sw - pad * 2;
+  int availH = sh - gy - BOTTOM_BAR_H - 14;
+  cw = availW / cols;
+  ch = availH / rows;
+}
+
+void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+
+  r.clearScreen();
+  if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
+
+  uiDrawStatusBar(r, gpio, "Prodigy Sticky");
+
+  int cols, rows, gx, gy, cw, ch;
+  homeGridMetrics(r, cols, rows, gx, gy, cw, ch);
+
+  for (int i = 0; i < 8; i++) {
+    int c = i % cols;
+    int row = i / cols;
+    int x = gx + c * cw + 6;
+    int y = gy + row * ch + 6;
+    int w = cw - 12;
+    int h = ch - 12;
+    bool sel = (i == homeSel);
+
+    if (sel) {
+      uiFillRect(r, x, y, w, h, tc);
+    } else {
+      r.drawRect(x, y, w, h, tc);
+      r.drawRect(x + 1, y + 1, w - 2, h - 2, tc);
+    }
+
+    // Dynamic subtitle for status-rich tiles
+    char sub[40];
+    if (i == 2) {
+      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
+    } else if (i == 3) {
+      if (WiFi.status() == WL_CONNECTED) {
+        snprintf(sub, sizeof(sub), "%s", WiFi.SSID().c_str());
+      } else {
+        snprintf(sub, sizeof(sub), "Disconnected");
+      }
+    } else if (i == 4) {
+      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
+    } else if (i == 5) {
+      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready (/apps)" : "No SD Card");
+    } else if (i == 6) {
+      snprintf(sub, sizeof(sub), "Gyro: %s", gConfig.gyroAuto ? "Auto" : "Locked");
+    } else {
+      snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
+    }
+
+    int titleY = y + h / 2 - 20;
+    int subY = y + h / 2 + 8;
+    int tw = r.getTextWidth(FONT_BODY, HOME_APPS[i].title, EpdFontFamily::BOLD);
+    int tx = x + (w - tw) / 2;
+    if (tx < x + 6) tx = x + 6;
+    uiText(r, FONT_BODY, tx, titleY, HOME_APPS[i].title, w - 12, sel ? !tc : tc, EpdFontFamily::BOLD);
+
+    int stw = r.getTextWidth(FONT_SMALL, sub);
+    int stx = x + (w - stw) / 2;
+    if (stx < x + 6) stx = x + 6;
+    uiText(r, FONT_SMALL, stx, subY, sub, w - 12, sel ? !tc : tc);
+  }
+
+  uiDrawBottomBar(r, "Prev", "Next", "Refresh", "Open");
+}
+
+static void activateHomeItem(int idx) {
+  if (idx < 0 || idx >= 8) return;
+  if (idx == 6) {
+    // Rotate manually & lock gyro if auto was on, or cycle 90 deg
+    gConfig.gyroAuto = false;
+    Orientation next = (Orientation)(((int)gConfig.orientation + 1) % 4);
+    applyOrientation(next);
+    storageSaveConfig(gConfig);
+    return;
+  }
+  gScreen = HOME_APPS[idx].target;
+  gScreenDirty = true;
+}
+
+void handleHomeTap(GfxRenderer& r, int x, int y) {
+  int bar = uiHitBottomBar(r, x, y);
+  if (bar >= 0) {
+    if (bar == 0) { homeSel = (homeSel + 7) % 8; gScreenDirty = true; }
+    else if (bar == 1) { homeSel = (homeSel + 1) % 8; gScreenDirty = true; }
+    else if (bar == 2) { gForceFullRefresh = true; gScreenDirty = true; }
+    else if (bar == 3) { activateHomeItem(homeSel); }
+    return;
+  }
+
+  int cols, rows, gx, gy, cw, ch;
+  homeGridMetrics(r, cols, rows, gx, gy, cw, ch);
+  if (x >= gx && y >= gy) {
+    int c = (x - gx) / cw;
+    int row = (y - gy) / ch;
+    if (c >= 0 && c < cols && row >= 0 && row < rows) {
+      int idx = row * cols + c;
+      if (idx >= 0 && idx < 8) {
+        homeSel = idx;
+        activateHomeItem(idx);
+      }
+    }
+  }
+}
+
+void handleHomeKey(const KeyEvent& ev) {
+  if (!ev.pressed) return;
+  if (ev.hidCode == HID_KEY_UP || ev.hidCode == HID_KEY_LEFT) {
+    homeSel = (homeSel + 7) % 8;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_DOWN || ev.hidCode == HID_KEY_RIGHT || ev.hidCode == HID_KEY_TAB) {
+    homeSel = (homeSel + 1) % 8;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
+    activateHomeItem(homeSel);
+  }
+}
+
+// ===========================================================================
+// SETTINGS SCREEN
+// ===========================================================================
+
+static const char* SETTINGS_LABELS[] = {
+  "Gyro Auto-Rotate",
+  "Orientation",
+  "Dark Mode",
+  "Browser Mode",
+  "Companion Server URL",
+  "Browser Home URL",
+  "Tailscale Auto-Connect",
+  "Korean SD Font",
+  "Format microSD (FAT32)",
+  "AI Button (Phase 2)",
+  "Full Screen Refresh",
+};
+static constexpr int SETTINGS_COUNT = 11;
+
+void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+
+  r.clearScreen();
+  if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
+  uiDrawStatusBar(r, gpio, "Settings");
+
+  const int listTop = STATUS_BAR_H + 8;
+  const int lineH = 38;
+  int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
+  if (maxVis < 1) maxVis = 1;
+  int startIdx = 0;
+  if (settingsSel >= maxVis) startIdx = settingsSel - maxVis + 1;
+
+  for (int i = 0; i < maxVis && (startIdx + i) < SETTINGS_COUNT; i++) {
+    int idx = startIdx + i;
+    int y = listTop + i * lineH;
+    bool sel = (idx == settingsSel);
+    int ty = uiCenterY(r, FONT_UI, y, lineH - 2);
+
+    if (sel) uiFillRect(r, 6, y, sw - 12, lineH - 2, tc);
+    uiText(r, FONT_UI, 14, ty, SETTINGS_LABELS[idx], sw / 2 + 10, sel ? !tc : tc);
+
+    char val[64] = "";
+    switch (idx) {
+      case 0: strcpy(val, gConfig.gyroAuto ? "ON" : "OFF"); break;
+      case 1:
+        switch (gConfig.orientation) {
+          case Orientation::PORTRAIT: strcpy(val, "Portrait"); break;
+          case Orientation::LANDSCAPE_CW: strcpy(val, "Landscape CW"); break;
+          case Orientation::PORTRAIT_INV: strcpy(val, "Inverted"); break;
+          case Orientation::LANDSCAPE_CCW: strcpy(val, "Landscape CCW"); break;
+        }
+        break;
+      case 2: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
+      case 3: strcpy(val, gConfig.browserRemoteMode ? "Remote Chrome" : "Lite HTML"); break;
+      case 4: strncpy(val, gConfig.companionUrl, sizeof(val) - 1); break;
+      case 5: strncpy(val, gConfig.browserHomeUrl, sizeof(val) - 1); break;
+      case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
+      case 7: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 8: strcpy(val, sdFormatConfirm ? "TAP AGAIN TO FORMAT!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 9: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
+      case 10: strcpy(val, "Tap to clear"); break;
+    }
+    uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val, sel ? !tc : tc);
+  }
+
+  uiDrawBottomBar(r, "Up", "Down", "Home", "Toggle");
+}
+
+static void toggleSetting(int idx) {
+  switch (idx) {
+    case 0:
+      gConfig.gyroAuto = !gConfig.gyroAuto;
+      storageSaveConfig(gConfig);
+      break;
+    case 1:
+      gConfig.gyroAuto = false;
+      applyOrientation((Orientation)(((int)gConfig.orientation + 1) % 4));
+      storageSaveConfig(gConfig);
+      break;
+    case 2:
+      gConfig.darkMode = !gConfig.darkMode;
+      gForceFullRefresh = true;
+      storageSaveConfig(gConfig);
+      break;
+    case 3:
+      gConfig.browserRemoteMode = !gConfig.browserRemoteMode;
+      storageSaveConfig(gConfig);
+      break;
+    case 4:
+      gTextInput.open("Companion Bridge URL", gConfig.companionUrl, false, [](const std::string& v) {
+        strncpy(gConfig.companionUrl, v.c_str(), sizeof(gConfig.companionUrl) - 1);
+        storageSaveConfig(gConfig);
+      });
+      break;
+    case 5:
+      gTextInput.open("Browser Home URL (AI Web)", gConfig.browserHomeUrl, false, [](const std::string& v) {
+        strncpy(gConfig.browserHomeUrl, v.c_str(), sizeof(gConfig.browserHomeUrl) - 1);
+        storageSaveConfig(gConfig);
+      });
+      break;
+    case 6:
+      gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
+      storageSaveConfig(gConfig);
+      break;
+    case 7:
+      sdFormatConfirm = false;
+      koreanFontBegin();
+      break;
+    case 8:
+      if (!sdFormatConfirm) {
+        sdFormatConfirm = true;
+      } else {
+        sdFormatConfirm = false;
+        storageFormatSdFat32();
+      }
+      break;
+    case 9:
+      sdFormatConfirm = false;
+      if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
+      else strcpy(gConfig.aiProvider, "claude");
+      storageSaveConfig(gConfig);
+      break;
+    case 10:
+      sdFormatConfirm = false;
+      gForceFullRefresh = true;
+      break;
+  }
+  gScreenDirty = true;
+}
+
+void handleSettingsTap(GfxRenderer& r, int x, int y) {
+  int bar = uiHitBottomBar(r, x, y);
+  if (bar >= 0) {
+    if (bar == 0) { settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
+    else if (bar == 1) { settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
+    else if (bar == 2) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+    else if (bar == 3) { toggleSetting(settingsSel); }
+    return;
+  }
+  const int listTop = STATUS_BAR_H + 8;
+  const int lineH = 38;
+  int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
+  if (maxVis < 1) maxVis = 1;
+  int startIdx = (settingsSel >= maxVis) ? (settingsSel - maxVis + 1) : 0;
+  if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
+    int row = (y - listTop) / lineH;
+    int idx = startIdx + row;
+    if (idx >= 0 && idx < SETTINGS_COUNT) {
+      settingsSel = idx;
+      toggleSetting(idx);
+    }
+  }
+}
+
+void handleSettingsKey(const KeyEvent& ev) {
+  if (!ev.pressed) return;
+  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+  else if (ev.hidCode == HID_KEY_UP) { settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
+  else if (ev.hidCode == HID_KEY_DOWN) { settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
+  else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') { toggleSetting(settingsSel); }
+}

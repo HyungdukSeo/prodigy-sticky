@@ -1,0 +1,12 @@
+# Prodigy Sticky 32MB Flash Partition Table (W25Q256)
+# nvs (0x9000) and otadata (0xe000) match sticky-os / sticky-micronotes offsets.
+# app0 (ota_0, 8MB): Prodigy Sticky OS main firmware
+# app1 (ota_1, 8MB): SD-OTA sideloadable app slot (/apps/*.bin)
+# spiffs (15.8MB):   Internal LittleFS fallback when microSD is absent
+# Name,   Type, SubType,  Offset,     Size,       Flags
+nvs,      data, nvs,      0x9000,     0x5000,
+otadata,  data, ota,      0xe000,     0x2000,
+app0,     app,  ota_0,    0x10000,    0x800000,
+app1,     app,  ota_1,    0x810000,   0x800000,
+spiffs,   data, spiffs,   0x1010000,  0xFE0000,
+coredump, data, coredump, 0x1FF0000,  0x10000,

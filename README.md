@@ -1,0 +1,97 @@
+# Prodigy Sticky
+
+**Seeed Studio reTerminal Sticky (ESP32-S3R8, 32 MB Flash, 8 MB OPI PSRAM, 800×480 E-Ink, GT911 Touch, LSM6DS3TR-C IMU, microSD)** 전용 올인원 네트워크/터미널/브라우저 펌웨어입니다.
+
+## 주요 기능
+
+1. **Wi-Fi Manager**
+   - 2.4 GHz AP 스캔(신호 세기·저장 여부 표시), 다중 프로필 저장(`/prodigy/config.json`), 부팅 시 자동 재연결, NTP 시각 동기화(KST) + PCF8563 RTC 백업.
+2. **BLE 무선 키보드 호스트 (NimBLE)**
+   - HID 키보드(`0x1812`) 최상단 정렬 + 비연결 잡음 비콘 필터링 + 전체 화면 동적 리스트.
+   - 최대 4대 페어링 저장 및 자동 재연결, 터미널 특수키(`Ctrl+A~Z`, `Esc`, `Tab`, 방향키, `PgUp/PgDn`) 지원.
+   - BLE 키보드가 없을 때도 모든 입력을 처리할 수 있는 **온스크린 터치 키보드(OSK)** 내장.
+3. **Tailscale 하이브리드 VPN (`MicroLink`)**
+   - ESP32-S3 온디바이스에서 `ts2021` + WireGuard + STUN/DISCO + DERP 릴레이로 Tailnet(`100.x.y.z`) 직접 접속.
+   - **Auth Key (`tskey-auth-...`)** 또는 **무키 인터랙티브 로그인(QR 코드 화면 표시 → 스마트폰 승인)** 모두 지원.
+   - Tailnet 피어 목록 조회 및 원탭 SSH 연결.
+4. **브라우저 (외부 서버 Web AI Chat + Tailscale 웹 접속)**
+   - **Remote Chromium 모드 (Companion 브리지)**: Tailscale/LAN 내부 PC·서버에서 [`companion/server.py`](companion/server.py)를 실행하면, 실제 Headless Chromium 화면을 800×480 E-Ink 1-bit 디더링 프레임으로 수신하고 터치 탭·스크롤 및 BLE 키보드 명령을 그대로 전달(외부 Web AI Chat 서버, Open WebUI, ChatGPT/Claude/Gemini 웹, Tailscale 로그인 페이지 완벽 지원).
+   - **Lite HTML 모드 (온디바이스 단독)**: 별도 서버 없이 HTTP/HTTPS 페이지를 직접 파싱·렌더링(SD 한글 폰트 지원).
+5. **터미널 (SSH2 + Telnet, 최대 10개 프로필)**
+   - `IP / Host`, `Port`, `ID`, `Password`, 프로토콜(`SSH2` / `Telnet`)을 최대 **10개**까지 `/prodigy/terminals.json`에 저장하고 원탭 접속.
+   - `libssh2` (mbedTLS 백엔드) 기반 SSH2 + RFC854 Telnet + VT100/ANSI 에뮬레이터 + 240줄 스크롤백 + 터치 단축바(`Ctrl+C`, `Type Cmd`, `Tab/Esc`, `Close`).
+6. **터치 GUI + 자이로 자동 회전**
+   - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전(수동 잠금 토글 지원) + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
+7. **16 GB microSD Sideload (SD-OTA 런처 + 대용량 리소스 오프로드)**
+   - 32 MB 내장 플래시를 `ota_0` (8 MB Prodigy OS) + `ota_1` (8 MB SD 사이드로드 슬롯) + `spiffs` (15.8 MB LittleFS 폴백)으로 분할.
+   - microSD `/apps/*.bin`에 다른 ESP32-S3 펌웨어(예: `sticky-micronotes.bin`, `sticky-os.bin`)를 넣어두면 기기에서 선택해 `ota_1`으로 즉시 사이드로드 전환 실행.
+   - **안전 복귀**: 부팅 시 물리 버튼 **`UP + DOWN`**을 누르고 있으면 언제든 `ota_0`(Prodigy Sticky OS)로 복귀.
+   - 대용량 한글 비트맵 폰트(`/prodigy/fonts/hangul_16.bin`)를 SD에서 PSRAM으로 온디맨드 로드.
+
+---
+
+## microSD 디렉터리 구성
+
+```text
+/prodigy/
+  config.json          # Wi-Fi, Tailscale AuthKey/Hostname, Companion URL, UI 설정
+  terminals.json       # SSH/Telnet 터미널 프로필 (최대 10개)
+  bookmarks.json       # 브라우저 즐겨찾기
+  fonts/
+    hangul_16.bin      # SD 한글 16x16 비트맵 폰트 (tools/gen_korean_font.py 로 생성)
+  logs/                # 세션 로그
+/apps/
+  *.bin                # SD-OTA 사이드로드 앱 바이너리
+```
+
+### SD 한글 폰트 생성 (선택)
+```bash
+python3 tools/gen_korean_font.py "" hangul_16.bin
+# 생성된 hangul_16.bin 을 microSD 의 /prodigy/fonts/hangul_16.bin 에 복사
+```
+
+---
+
+## 빌드 및 플래싱
+
+> **주의**: reTerminal Sticky는 반드시 **`DIO` / `40 MHz` / `32MB`**로 플래싱해야 합니다. (`QIO / 80 MHz` 사용 시 부트루프 발생)
+
+```bash
+# 빌드만
+./scripts/flash.sh "" build
+
+# 최초 전체 설치 (통합 팩토리 이미지 생성 + 0x0 플래싱)
+./scripts/flash.sh /dev/cu.usbmodemXXXX full
+
+# 앱 영역(0x10000)만 빠르게 업데이트
+./scripts/flash.sh /dev/cu.usbmodemXXXX app
+
+# 시리얼 모니터
+pio device monitor -e prodigy_sticky --port /dev/cu.usbmodemXXXX -b 115200
+```
+
+---
+
+## Companion 원격 Chromium 브리지 서버 (Web AI Chat용)
+
+Tailscale 내부 서버 또는 PC에서 실행하면 Prodigy Sticky의 Browser(Chrome 모드)가 외부 Web AI Chat 서버를 풀 브라우저로 이용할 수 있습니다. 자세한 내용은 [`companion/README.md`](companion/README.md)를 참고하세요.
+
+```bash
+cd companion
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+playwright install chromium
+PRODIGY_START_URL="http://100.x.y.z:3000" python server.py
+```
+
+---
+
+## 로드맵 (Phase 2)
+- 물리 AI 버튼(`GPIO4`) → Claude / Gemini 직접 프로바이더 단축 연동.
+
+## 참고 프로젝트
+- [Seeed-Projects/OSHW-reTerminal-Sticky](https://github.com/Seeed-Projects/OSHW-reTerminal-Sticky)
+- [Sticky-OS/sticky-os](https://github.com/Sticky-OS/sticky-os)
+- [sticky-micronotes](https://github.com/LowFlowIO/sticky-micronotes)
+- [CamM2325/microlink](https://github.com/CamM2325/microlink)
+- [playmiel/libssh2_esp32](https://github.com/playmiel/libssh2_esp32)
