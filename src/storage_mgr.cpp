@@ -178,6 +178,7 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   copyStr(cfg.browserHomeUrl, sizeof(cfg.browserHomeUrl), root, "browserHomeUrl", "http://100.64.0.1:3000");
   const cJSON* rem = cJSON_GetObjectItemCaseSensitive(root, "browserRemoteMode");
   if (cJSON_IsBool(rem)) cfg.browserRemoteMode = cJSON_IsTrue(rem);
+  copyStr(cfg.pepeUrl, sizeof(cfg.pepeUrl), root, "pepeUrl", "http://100.64.0.1:17810/?k=");
 
   copyStr(cfg.aiProvider, sizeof(cfg.aiProvider), root, "aiProvider", "claude");
 
@@ -213,6 +214,7 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddStringToObject(root, "companionUrl", cfg.companionUrl);
   cJSON_AddStringToObject(root, "browserHomeUrl", cfg.browserHomeUrl);
   cJSON_AddBoolToObject(root, "browserRemoteMode", cfg.browserRemoteMode);
+  cJSON_AddStringToObject(root, "pepeUrl", cfg.pepeUrl);
   cJSON_AddStringToObject(root, "aiProvider", cfg.aiProvider);
 
   cJSON* wifiArr = cJSON_CreateArray();

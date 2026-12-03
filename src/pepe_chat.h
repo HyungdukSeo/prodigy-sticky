@@ -1,0 +1,28 @@
+#pragma once
+
+#include "app_config.h"
+#include <GfxRenderer.h>
+#include <HalGPIO.h>
+
+void pepeChatBegin();
+void pepeChatLoop();
+void pepeChatEnsureConnected();
+void pepeChatDisconnect();
+bool pepeChatIsConnected();
+const char* pepeChatStatusShort();
+
+// Save a pairing URL (e.g. http://host:port/?k=KEY), switch to PEPE_CHAT, and connect
+void pepeChatOpenWithUrl(const char* url);
+
+// Screens
+void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio);
+void handlePepeChatTap(GfxRenderer& r, int x, int y);
+void handlePepeChatKey(const KeyEvent& ev);
+
+void drawPepeRoomsScreen(GfxRenderer& r, HalGPIO& gpio);
+void handlePepeRoomsTap(GfxRenderer& r, int x, int y);
+void handlePepeRoomsKey(const KeyEvent& ev);
+
+// USB serial diagnostics
+void pepeChatDumpDebug();
+void pepeChatSelectRoomIndex(int idx);

@@ -21,6 +21,7 @@
 #include "terminal_app.h"
 #include "tailscale_mgr.h"
 #include "browser_app.h"
+#include "pepe_chat.h"
 #include "sd_launcher.h"
 
 // Global state
@@ -71,6 +72,8 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::BLUETOOTH:        handleBluetoothKey(ev); break;
     case AppScreen::SD_APPS:          handleSdAppsKey(ev); break;
     case AppScreen::SETTINGS:         handleSettingsKey(ev); break;
+    case AppScreen::PEPE_CHAT:        handlePepeChatKey(ev); break;
+    case AppScreen::PEPE_ROOMS:       handlePepeRoomsKey(ev); break;
   }
 }
 
@@ -90,6 +93,8 @@ static void dispatchTap(int x, int y) {
     case AppScreen::BLUETOOTH:        handleBluetoothTap(gRenderer, x, y); break;
     case AppScreen::SD_APPS:          handleSdAppsTap(gRenderer, x, y); break;
     case AppScreen::SETTINGS:         handleSettingsTap(gRenderer, x, y); break;
+    case AppScreen::PEPE_CHAT:        handlePepeChatTap(gRenderer, x, y); break;
+    case AppScreen::PEPE_ROOMS:       handlePepeRoomsTap(gRenderer, x, y); break;
   }
 }
 
@@ -98,6 +103,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::WIFI) wifiMgrStartScan();
     if (gScreen == AppScreen::BLUETOOTH) bleKbdStartScan();
     if (gScreen == AppScreen::SD_APPS) sdLauncherRefreshList();
+    if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
   }
 
@@ -112,6 +118,8 @@ static void renderCurrentScreen() {
     case AppScreen::BLUETOOTH:        drawBluetoothScreen(gRenderer, gGpio); break;
     case AppScreen::SD_APPS:          drawSdAppsScreen(gRenderer, gGpio); break;
     case AppScreen::SETTINGS:         drawSettingsScreen(gRenderer, gGpio); break;
+    case AppScreen::PEPE_CHAT:        drawPepeChatScreen(gRenderer, gGpio); break;
+    case AppScreen::PEPE_ROOMS:       drawPepeRoomsScreen(gRenderer, gGpio); break;
   }
 
   if (gTextInput.isOpen()) {
@@ -129,6 +137,7 @@ static void renderCurrentScreen() {
 static void enterDeepSleepClean() {
   Serial.println("[SYS] Shutting down subsystems for deep sleep...");
   terminalDisconnect();
+  pepeChatDisconnect();
   tailscaleStop();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -256,9 +265,27 @@ static void pollSerialCommands() {
         if (serialCmdBuf.length() > 9) slot = serialCmdBuf.substring(9).toInt();
         if (slot < 1) slot = 1;
         terminalTestConnectSlot(slot);
+      } else if (serialCmdBuf.startsWith("PEPE_URL ")) {
+        String u = serialCmdBuf.substring(9);
+        u.trim();
+        if (u.length() > 0) {
+          pepeChatOpenWithUrl(u.c_str());
+          Serial.println("[CMD] PEPE_URL saved & opened");
+        }
+      } else if (serialCmdBuf == "PEPE_OPEN") {
+        Serial.println("[CMD] Opening PePe AI Chat...");
+        pepeChatEnsureConnected();
+        gScreen = AppScreen::PEPE_CHAT;
+        gScreenDirty = true;
+      } else if (serialCmdBuf == "PEPE_INFO") {
+        pepeChatDumpDebug();
+      } else if (serialCmdBuf.startsWith("PEPE_ROOM")) {
+        int idx = 0;
+        if (serialCmdBuf.length() > 9) idx = serialCmdBuf.substring(9).toInt();
+        pepeChatSelectRoomIndex(idx);
       }
       serialCmdBuf = "";
-    } else if (serialCmdBuf.length() < 64) {
+    } else if (serialCmdBuf.length() < 300) {
       serialCmdBuf += c;
     }
   }
@@ -291,6 +318,7 @@ void setup() {
   terminalBegin();
   tailscaleBegin();
   browserBegin();
+  pepeChatBegin();
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();
@@ -319,6 +347,7 @@ void loop() {
   tailscaleLoop();
   terminalLoop();
   browserLoop();
+  pepeChatLoop();
 
   if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 60000)) {
     lastClockTickMs = millis();

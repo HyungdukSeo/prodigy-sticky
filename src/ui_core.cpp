@@ -3,6 +3,7 @@
 #include "rtc_clock.h"
 #include "storage_mgr.h"
 #include "korean_font.h"
+#include "pepe_chat.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -222,12 +223,12 @@ struct HomeAppDef {
 
 static const HomeAppDef HOME_APPS[8] = {
   { "Terminal",  "SSH2 / Telnet (10)",  AppScreen::TERMINAL_LIST },
-  { "Browser",   "Web AI Chat / Lite",  AppScreen::BROWSER },
-  { "Tailscale", "VPN & Device Auth",   AppScreen::TAILSCALE },
+  { "PePe Chat", "Native PePe AI Chat", AppScreen::PEPE_CHAT },
+  { "Browser",   "Chrome / Lite HTML",  AppScreen::BROWSER },
+  { "Tailscale", "VPN & Exit Node",     AppScreen::TAILSCALE },
   { "Wi-Fi",     "AP Scan & Connect",   AppScreen::WIFI },
   { "Bluetooth", "BLE Keyboard Host",   AppScreen::BLUETOOTH },
   { "SD Apps",   "16GB Sideload OTA",   AppScreen::SD_APPS },
-  { "Rotate",    "Flip / Gyro Toggle",  AppScreen::HOME },
   { "Settings",  "System & Prefs",      AppScreen::SETTINGS },
 };
 
@@ -277,20 +278,20 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
 
     // Dynamic subtitle for status-rich tiles
     char sub[40];
-    if (i == 2) {
-      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
+    if (i == 1) {
+      snprintf(sub, sizeof(sub), "%s", pepeChatStatusShort());
     } else if (i == 3) {
+      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
+    } else if (i == 4) {
       if (WiFi.status() == WL_CONNECTED) {
         snprintf(sub, sizeof(sub), "%s", WiFi.SSID().c_str());
       } else {
         snprintf(sub, sizeof(sub), "Disconnected");
       }
-    } else if (i == 4) {
-      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
     } else if (i == 5) {
-      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready (/apps)" : "No SD Card");
+      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
     } else if (i == 6) {
-      snprintf(sub, sizeof(sub), "Gyro: %s", gConfig.gyroAuto ? "Auto" : "Locked");
+      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready (/apps)" : "No SD Card");
     } else {
       snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
     }
@@ -308,19 +309,11 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
     uiText(r, FONT_SMALL, stx, subY, sub, w - 12, sel ? !tc : tc);
   }
 
-  uiDrawBottomBar(r, "Prev", "Next", "Refresh", "Open");
+  uiDrawBottomBar(r, "Rotate", "Next", "Refresh", "Open");
 }
 
 static void activateHomeItem(int idx) {
   if (idx < 0 || idx >= 8) return;
-  if (idx == 6) {
-    // Rotate manually & lock gyro if auto was on, or cycle 90 deg
-    gConfig.gyroAuto = false;
-    Orientation next = (Orientation)(((int)gConfig.orientation + 1) % 4);
-    applyOrientation(next);
-    storageSaveConfig(gConfig);
-    return;
-  }
   gScreen = HOME_APPS[idx].target;
   gScreenDirty = true;
 }
@@ -328,7 +321,12 @@ static void activateHomeItem(int idx) {
 void handleHomeTap(GfxRenderer& r, int x, int y) {
   int bar = uiHitBottomBar(r, x, y);
   if (bar >= 0) {
-    if (bar == 0) { homeSel = (homeSel + 7) % 8; gScreenDirty = true; }
+    if (bar == 0) {
+      gConfig.gyroAuto = false;
+      Orientation next = (Orientation)(((int)gConfig.orientation + 1) % 4);
+      applyOrientation(next);
+      storageSaveConfig(gConfig);
+    }
     else if (bar == 1) { homeSel = (homeSel + 1) % 8; gScreenDirty = true; }
     else if (bar == 2) { gForceFullRefresh = true; gScreenDirty = true; }
     else if (bar == 3) { activateHomeItem(homeSel); }
@@ -371,6 +369,7 @@ static const char* SETTINGS_LABELS[] = {
   "Gyro Auto-Rotate",
   "Orientation",
   "Dark Mode",
+  "PePe AI Chat URL",
   "Browser Mode",
   "Companion Server URL",
   "Browser Home URL",
@@ -380,7 +379,7 @@ static const char* SETTINGS_LABELS[] = {
   "AI Button (Phase 2)",
   "Full Screen Refresh",
 };
-static constexpr int SETTINGS_COUNT = 11;
+static constexpr int SETTINGS_COUNT = 12;
 
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
@@ -419,14 +418,15 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
         }
         break;
       case 2: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
-      case 3: strcpy(val, gConfig.browserRemoteMode ? "Remote Chrome" : "Lite HTML"); break;
-      case 4: strncpy(val, gConfig.companionUrl, sizeof(val) - 1); break;
-      case 5: strncpy(val, gConfig.browserHomeUrl, sizeof(val) - 1); break;
-      case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
-      case 7: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 8: strcpy(val, sdFormatConfirm ? "TAP AGAIN TO FORMAT!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 9: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
-      case 10: strcpy(val, "Tap to clear"); break;
+      case 3: strncpy(val, gConfig.pepeUrl, sizeof(val) - 1); break;
+      case 4: strcpy(val, gConfig.browserRemoteMode ? "Remote Chrome" : "Lite HTML"); break;
+      case 5: strncpy(val, gConfig.companionUrl, sizeof(val) - 1); break;
+      case 6: strncpy(val, gConfig.browserHomeUrl, sizeof(val) - 1); break;
+      case 7: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
+      case 8: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 9: strcpy(val, sdFormatConfirm ? "TAP AGAIN TO FORMAT!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 10: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
+      case 11: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val, sel ? !tc : tc);
   }
@@ -451,30 +451,39 @@ static void toggleSetting(int idx) {
       storageSaveConfig(gConfig);
       break;
     case 3:
+      gTextInput.open("PePe AI Chat URL (?k=...)", gConfig.pepeUrl, false, [](const std::string& v) {
+        if (!v.empty()) {
+          strncpy(gConfig.pepeUrl, v.c_str(), sizeof(gConfig.pepeUrl) - 1);
+          gConfig.pepeUrl[sizeof(gConfig.pepeUrl) - 1] = '\0';
+          storageSaveConfig(gConfig);
+        }
+      });
+      break;
+    case 4:
       gConfig.browserRemoteMode = !gConfig.browserRemoteMode;
       storageSaveConfig(gConfig);
       break;
-    case 4:
+    case 5:
       gTextInput.open("Companion Bridge URL", gConfig.companionUrl, false, [](const std::string& v) {
         strncpy(gConfig.companionUrl, v.c_str(), sizeof(gConfig.companionUrl) - 1);
         storageSaveConfig(gConfig);
       });
       break;
-    case 5:
+    case 6:
       gTextInput.open("Browser Home URL (AI Web)", gConfig.browserHomeUrl, false, [](const std::string& v) {
         strncpy(gConfig.browserHomeUrl, v.c_str(), sizeof(gConfig.browserHomeUrl) - 1);
         storageSaveConfig(gConfig);
       });
       break;
-    case 6:
+    case 7:
       gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
       storageSaveConfig(gConfig);
       break;
-    case 7:
+    case 8:
       sdFormatConfirm = false;
       koreanFontBegin();
       break;
-    case 8:
+    case 9:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -482,13 +491,13 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 9:
+    case 10:
       sdFormatConfirm = false;
       if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
       else strcpy(gConfig.aiProvider, "claude");
       storageSaveConfig(gConfig);
       break;
-    case 10:
+    case 11:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;

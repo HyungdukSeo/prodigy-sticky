@@ -4,6 +4,7 @@
 #include "korean_font.h"
 #include "storage_mgr.h"
 #include "tailscale_mgr.h"
+#include "pepe_chat.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -363,52 +364,127 @@ static void parseLiteHtmlWorker(const std::string& html, int charsPerRow) {
   xSemaphoreGive(browserMutex);
 }
 
+struct LiteHdrCtx {
+  std::string location;
+  std::string cookies;
+  bool isPepeAuth = false;
+};
+
+static esp_err_t liteEventHandler(esp_http_client_event_t* evt) {
+  auto* ctx = (LiteHdrCtx*)evt->user_data;
+  if (evt->event_id == HTTP_EVENT_ON_HEADER && ctx && evt->header_key && evt->header_value) {
+    if (strcasecmp(evt->header_key, "Location") == 0) {
+      ctx->location = evt->header_value;
+    } else if (strcasecmp(evt->header_key, "Set-Cookie") == 0) {
+      std::string sc = evt->header_value;
+      size_t semi = sc.find(';');
+      std::string kv = (semi == std::string::npos) ? sc : sc.substr(0, semi);
+      if (!kv.empty()) {
+        if (!ctx->cookies.empty()) ctx->cookies += "; ";
+        ctx->cookies += kv;
+        if (kv.rfind("pepe_m=", 0) == 0) ctx->isPepeAuth = true;
+      }
+    }
+  }
+  return ESP_OK;
+}
+
+static std::string resolveRedirectUrl(const std::string& curUrl, const std::string& loc) {
+  if (loc.find("://") != std::string::npos) return loc;
+  size_t schemeEnd = curUrl.find("://");
+  if (schemeEnd == std::string::npos) return loc;
+  size_t pathStart = curUrl.find('/', schemeEnd + 3);
+  std::string origin = (pathStart == std::string::npos) ? curUrl : curUrl.substr(0, pathStart);
+  if (!loc.empty() && loc[0] == '/') return origin + loc;
+  return origin + "/" + loc;
+}
+
 static bool fetchLitePageWorker(const std::string& rawUrl, int viewW) {
   if (WiFi.status() != WL_CONNECTED) {
     setBrowserStatus("No Wi-Fi");
     return false;
   }
-  std::string wgIf;
-  std::string url = prepareUrlForTailscale(rawUrl, wgIf);
 
-  struct ifreq ifr = {};
-  esp_http_client_config_t cfg = {};
-  cfg.url = url.c_str();
-  cfg.method = HTTP_METHOD_GET;
-  cfg.timeout_ms = 12000;
-  cfg.crt_bundle_attach = esp_crt_bundle_attach;
-  cfg.max_redirection_count = 5;
-  if (!wgIf.empty()) {
-    strncpy(ifr.ifr_name, wgIf.c_str(), sizeof(ifr.ifr_name) - 1);
-    cfg.if_name = &ifr;
-  }
-
-  esp_http_client_handle_t cli = esp_http_client_init(&cfg);
-  if (!cli) {
-    setBrowserStatus("Invalid URL");
-    return false;
-  }
-  esp_err_t err = esp_http_client_open(cli, 0);
-  if (err != ESP_OK) {
-    char b[48];
-    snprintf(b, sizeof(b), "Connect error %d", (int)err);
-    setBrowserStatus(b);
-    esp_http_client_cleanup(cli);
-    return false;
-  }
-  esp_http_client_fetch_headers(cli);
-  int status = esp_http_client_get_status_code(cli);
-
+  std::string curUrl = rawUrl;
+  std::string cookieJar;
+  int status = 0;
   std::string raw;
   raw.reserve(16384);
-  char chunk[1024];
-  while (raw.size() < 65536) {
-    int n = esp_http_client_read(cli, chunk, sizeof(chunk));
-    if (n <= 0) break;
-    raw.append(chunk, (size_t)n);
+
+  for (int hop = 0; hop < 6; hop++) {
+    std::string wgIf;
+    std::string url = prepareUrlForTailscale(curUrl, wgIf);
+
+    LiteHdrCtx hctx;
+    struct ifreq ifr = {};
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.method = HTTP_METHOD_GET;
+    cfg.timeout_ms = 12000;
+    cfg.event_handler = liteEventHandler;
+    cfg.user_data = &hctx;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.disable_auto_redirect = true;
+    if (!wgIf.empty()) {
+      strncpy(ifr.ifr_name, wgIf.c_str(), sizeof(ifr.ifr_name) - 1);
+      cfg.if_name = &ifr;
+    }
+
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (!cli) {
+      setBrowserStatus("Invalid URL");
+      return false;
+    }
+    if (!cookieJar.empty()) {
+      esp_http_client_set_header(cli, "Cookie", cookieJar.c_str());
+    }
+
+    esp_err_t err = esp_http_client_open(cli, 0);
+    if (err != ESP_OK) {
+      char b[48];
+      snprintf(b, sizeof(b), "Connect error %d", (int)err);
+      Serial.printf("[BROWSER] Lite open(%s) err=%d\n", url.c_str(), (int)err);
+      setBrowserStatus(b);
+      esp_http_client_cleanup(cli);
+      return false;
+    }
+    esp_http_client_fetch_headers(cli);
+    status = esp_http_client_get_status_code(cli);
+
+    if (!hctx.cookies.empty()) {
+      if (!cookieJar.empty()) cookieJar += "; ";
+      cookieJar += hctx.cookies;
+    }
+
+    // Auto-detect PePe AI Chat pairing URL and switch straight to native PePe AI Chat app!
+    if (hctx.isPepeAuth) {
+      esp_http_client_close(cli);
+      esp_http_client_cleanup(cli);
+      Serial.printf("[BROWSER] Detected PePe AI Chat pairing URL -> launching native PePe Chat!\n");
+      pepeChatOpenWithUrl(rawUrl.c_str());
+      return true;
+    }
+
+    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+        !hctx.location.empty()) {
+      esp_http_client_close(cli);
+      esp_http_client_cleanup(cli);
+      curUrl = resolveRedirectUrl(curUrl, hctx.location);
+      Serial.printf("[BROWSER] Lite redirect %d -> %s\n", status, curUrl.c_str());
+      continue;
+    }
+
+    raw.clear();
+    char chunk[1024];
+    while (raw.size() < 65536) {
+      int n = esp_http_client_read(cli, chunk, sizeof(chunk));
+      if (n <= 0) break;
+      raw.append(chunk, (size_t)n);
+    }
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    break;
   }
-  esp_http_client_close(cli);
-  esp_http_client_cleanup(cli);
 
   int cols = (viewW - 12) / 8;
   if (cols < 20) cols = 20;

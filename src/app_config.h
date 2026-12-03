@@ -19,7 +19,9 @@ enum class AppScreen : uint8_t {
   WIFI,
   BLUETOOTH,
   SD_APPS,
-  SETTINGS
+  SETTINGS,
+  PEPE_CHAT,
+  PEPE_ROOMS
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
@@ -81,6 +83,9 @@ struct ProdigyConfig {
   char browserHomeUrl[192] = "http://100.64.0.1:3000";
   bool browserRemoteMode = true;  // true = Remote Chromium Companion, false = Lite HTML
   std::vector<BookmarkItem> bookmarks;
+
+  // Native PePe AI Chat (SSE + /api/cmd mobile protocol)
+  char pepeUrl[256] = "http://100.64.0.1:17810/?k=";
 
   // Terminal profiles (up to 10)
   TerminalProfile terminals[MAX_TERMINAL_PROFILES];
