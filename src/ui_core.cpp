@@ -249,7 +249,7 @@ void uiDrawQrCode(GfxRenderer& r, const char* data, int cx, int yTop, int maxSiz
 }
 
 // ===========================================================================
-// HOME SCREEN (9-App 3x3 Touch Icon Grid)
+// HOME SCREEN (6-App Responsive 2x3 / 3x2 Touch Grid)
 // ===========================================================================
 
 struct HomeAppDef {
@@ -258,29 +258,31 @@ struct HomeAppDef {
   AppScreen target;
 };
 
-static constexpr int HOME_APP_COUNT = 9;
+static constexpr int HOME_APP_COUNT = 6;
 static const HomeAppDef HOME_APPS[HOME_APP_COUNT] = {
   { "Terminal",  "SSH / Telnet",      AppScreen::TERMINAL_LIST },
   { "PePe Chat", "AI Chat",           AppScreen::PEPE_CHAT },
-  { "Notes",     "Memo & Checklist",  AppScreen::NOTES_LIST },
+  { "Notes",     "Memo & Voice",      AppScreen::NOTES_LIST },
   { "Bus",       "Nearest Stop",      AppScreen::BUS_ARRIVAL },
-  { "Tailscale", "VPN / Exit Node",   AppScreen::TAILSCALE },
-  { "Wi-Fi",     "Scan & Connect",    AppScreen::WIFI },
-  { "Bluetooth", "BLE Keyboard",      AppScreen::BLUETOOTH },
-  { "SD Apps",   "SD Sideload",       AppScreen::SD_APPS },
-  { "Settings",  "System Prefs",      AppScreen::SETTINGS },
+  { "SD Apps",   "Sudoku & Sideload", AppScreen::SD_APPS },
+  { "Settings",  "Wi-Fi / TS / BT",   AppScreen::SETTINGS },
 };
 
 static void homeGridMetrics(GfxRenderer& r, int& cols, int& rows, int& gx, int& gy, int& cw, int& ch) {
   int sw = r.getScreenWidth();
   int sh = r.getScreenHeight();
-  cols = 3;
-  rows = 3;
-  int pad = 12;
+  if (sw > sh) {
+    cols = 3;
+    rows = 2;
+  } else {
+    cols = 2;
+    rows = 3;
+  }
+  int pad = 14;
   gx = pad;
-  gy = STATUS_BAR_H + 12;
+  gy = STATUS_BAR_H + 14;
   int availW = sw - pad * 2;
-  int availH = sh - gy - BOTTOM_BAR_H - 12;
+  int availH = sh - gy - BOTTOM_BAR_H - 14;
   cw = availW / cols;
   ch = availH / rows;
 }
@@ -323,33 +325,23 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
     } else if (i == 3) {
       snprintf(sub, sizeof(sub), "%s", busStatusShort());
     } else if (i == 4) {
-      snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
-    } else if (i == 5) {
-      if (WiFi.status() == WL_CONNECTED) {
-        snprintf(sub, sizeof(sub), "%s", WiFi.SSID().c_str());
-      } else {
-        snprintf(sub, sizeof(sub), "Disconnected");
-      }
-    } else if (i == 6) {
-      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Ready" : "Pair KB");
-    } else if (i == 7) {
-      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready" : "No SD");
+      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "Sudoku / SD" : "Sudoku");
     } else {
       snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
     }
 
-    int th1 = r.getTextHeight(FONT_UI);
+    int th1 = r.getTextHeight(FONT_BODY);
     int th2 = r.getTextHeight(FONT_SMALL);
-    int gap = 6;
+    int gap = 8;
     int blockH = th1 + gap + th2;
     int titleY = y + (h - blockH) / 2;
     int subY = titleY + th1 + gap;
 
-    std::string tClip = r.truncatedText(FONT_UI, HOME_APPS[i].title, w - 10, EpdFontFamily::BOLD);
-    int tw = r.getTextWidth(FONT_UI, tClip.c_str(), EpdFontFamily::BOLD);
+    std::string tClip = r.truncatedText(FONT_BODY, HOME_APPS[i].title, w - 12, EpdFontFamily::BOLD);
+    int tw = r.getTextWidth(FONT_BODY, tClip.c_str(), EpdFontFamily::BOLD);
     int tx = x + (w - tw) / 2;
-    if (tx < x + 5) tx = x + 5;
-    r.drawText(FONT_UI, tx, titleY, tClip.c_str(), sel ? !tc : tc, EpdFontFamily::BOLD);
+    if (tx < x + 6) tx = x + 6;
+    r.drawText(FONT_BODY, tx, titleY, tClip.c_str(), sel ? !tc : tc, EpdFontFamily::BOLD);
 
     std::string sClip = r.truncatedText(FONT_SMALL, sub, w - 10);
     int stw = r.getTextWidth(FONT_SMALL, sClip.c_str());
@@ -415,6 +407,9 @@ void handleHomeKey(const KeyEvent& ev) {
 // ===========================================================================
 
 static const char* SETTINGS_LABELS[] = {
+  "Wi-Fi",
+  "Tailscale VPN",
+  "Bluetooth KB",
   "Gyro Auto-Rotate",
   "Orientation",
   "Dark Mode",
@@ -467,8 +462,14 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
 
     char val[64] = "";
     switch (idx) {
-      case 0: strcpy(val, gConfig.gyroAuto ? "ON" : "OFF"); break;
-      case 1:
+      case 0:
+        if (WiFi.status() == WL_CONNECTED) snprintf(val, sizeof(val), "%s >", WiFi.SSID().c_str());
+        else strcpy(val, "Disconnected >");
+        break;
+      case 1: snprintf(val, sizeof(val), "%s >", tailscaleStatusShort()); break;
+      case 2: strcpy(val, bleIsConnected() ? "Connected >" : "Pair KB >"); break;
+      case 3: strcpy(val, gConfig.gyroAuto ? "ON" : "OFF"); break;
+      case 4:
         switch (gConfig.orientation) {
           case Orientation::PORTRAIT: strcpy(val, "Portrait"); break;
           case Orientation::LANDSCAPE_CW: strcpy(val, "Landscape CW"); break;
@@ -476,23 +477,23 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
           case Orientation::LANDSCAPE_CCW: strcpy(val, "Landscape CCW"); break;
         }
         break;
-      case 2: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
-      case 3: strncpy(val, gConfig.pepeUrl, sizeof(val) - 1); break;
-      case 4: strcpy(val, gConfig.busArsId[0] ? gConfig.busArsId : "Auto Nearest"); break;
-      case 5: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
-      case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
-      case 7: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
-      case 8: strcpy(val, "Open >"); break;
-      case 9: strcpy(val, screensaverTimeoutLabel(gConfig.screensaverMin)); break;
-      case 10: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
-      case 11: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
-      case 12: strcpy(val, "Preview >"); break;
-      case 13: strcpy(val, voiceSttProviderLabel(gConfig.sttProvider)); break;
-      case 14: strcpy(val, gConfig.sttApiKey[0] ? "Configured" : "Not Set"); break;
-      case 15: strncpy(val, gConfig.sttUrl[0] ? gConfig.sttUrl : "(Custom only)", sizeof(val) - 1); break;
-      case 16: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 17: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 18: strcpy(val, "Tap to clear"); break;
+      case 5: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
+      case 6: strncpy(val, gConfig.pepeUrl, sizeof(val) - 1); break;
+      case 7: strcpy(val, gConfig.busArsId[0] ? gConfig.busArsId : "Auto Nearest"); break;
+      case 8: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
+      case 9: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
+      case 10: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
+      case 11: strcpy(val, "Open >"); break;
+      case 12: strcpy(val, screensaverTimeoutLabel(gConfig.screensaverMin)); break;
+      case 13: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
+      case 14: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
+      case 15: strcpy(val, "Preview >"); break;
+      case 16: strcpy(val, voiceSttProviderLabel(gConfig.sttProvider)); break;
+      case 17: strcpy(val, gConfig.sttApiKey[0] ? "Configured" : "Not Set"); break;
+      case 18: strncpy(val, gConfig.sttUrl[0] ? gConfig.sttUrl : "(Custom only)", sizeof(val) - 1); break;
+      case 19: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 20: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 21: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
                 sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
@@ -504,20 +505,32 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
 static void toggleSetting(int idx) {
   switch (idx) {
     case 0:
+      sdFormatConfirm = false;
+      gScreen = AppScreen::WIFI;
+      break;
+    case 1:
+      sdFormatConfirm = false;
+      gScreen = AppScreen::TAILSCALE;
+      break;
+    case 2:
+      sdFormatConfirm = false;
+      gScreen = AppScreen::BLUETOOTH;
+      break;
+    case 3:
       gConfig.gyroAuto = !gConfig.gyroAuto;
       storageSaveConfig(gConfig);
       break;
-    case 1:
+    case 4:
       gConfig.gyroAuto = false;
       applyOrientation((Orientation)(((int)gConfig.orientation + 1) % 4));
       storageSaveConfig(gConfig);
       break;
-    case 2:
+    case 5:
       gConfig.darkMode = !gConfig.darkMode;
       gForceFullRefresh = true;
       storageSaveConfig(gConfig);
       break;
-    case 3:
+    case 6:
       gTextInput.open("PePe AI Chat URL (?k=...)", gConfig.pepeUrl, false, [](const std::string& v) {
         if (!v.empty()) {
           strncpy(gConfig.pepeUrl, v.c_str(), sizeof(gConfig.pepeUrl) - 1);
@@ -526,7 +539,7 @@ static void toggleSetting(int idx) {
         }
       });
       break;
-    case 4:
+    case 7:
       gTextInput.open("Bus ARS-ID (empty=Auto Nearest)", gConfig.busArsId, false, [](const std::string& v) {
         strncpy(gConfig.busArsId, v.c_str(), sizeof(gConfig.busArsId) - 1);
         gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
@@ -534,52 +547,52 @@ static void toggleSetting(int idx) {
         storageSaveConfig(gConfig);
       });
       break;
-    case 5:
+    case 8:
       gTextInput.open("Seoul Bus OpenAPI Key", gConfig.busApiKey, false, [](const std::string& v) {
         strncpy(gConfig.busApiKey, v.c_str(), sizeof(gConfig.busApiKey) - 1);
         gConfig.busApiKey[sizeof(gConfig.busApiKey) - 1] = '\0';
         storageSaveConfig(gConfig);
       });
       break;
-    case 6:
+    case 9:
       gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
       storageSaveConfig(gConfig);
       if (gConfig.tailscaleAutoConnect && wifiMgrIsConnected() && !tailscaleIsConnected()) {
         tailscaleStart();
       }
       break;
-    case 7:
+    case 10:
       sdFormatConfirm = false;
       otaServerToggle();
       break;
-    case 8:
+    case 11:
       sdFormatConfirm = false;
       gScreen = AppScreen::OTA_UPDATE;
       break;
-    case 9:
+    case 12:
       sdFormatConfirm = false;
       gConfig.screensaverMin = screensaverNextTimeout(gConfig.screensaverMin);
       storageSaveConfig(gConfig);
       break;
-    case 10:
+    case 13:
       sdFormatConfirm = false;
       gConfig.screensaverStyle = (uint8_t)((gConfig.screensaverStyle + 1) % 3);
       storageSaveConfig(gConfig);
       break;
-    case 11:
+    case 14:
       sdFormatConfirm = false;
       gConfig.batteryAutoSleep = !gConfig.batteryAutoSleep;
       storageSaveConfig(gConfig);
       break;
-    case 12:
+    case 15:
       sdFormatConfirm = false;
       screensaverEnter();
       return;
-    case 13:
+    case 16:
       sdFormatConfirm = false;
       voiceSttCycleProvider();
       break;
-    case 14:
+    case 17:
       sdFormatConfirm = false;
       gTextInput.open("STT API Key (Groq/OpenAI/Gemini)", gConfig.sttApiKey, false, [](const std::string& v) {
         strncpy(gConfig.sttApiKey, v.c_str(), sizeof(gConfig.sttApiKey) - 1);
@@ -587,7 +600,7 @@ static void toggleSetting(int idx) {
         storageSaveConfig(gConfig);
       });
       break;
-    case 15:
+    case 18:
       sdFormatConfirm = false;
       gTextInput.open("Custom Whisper URL (http://...)", gConfig.sttUrl, false, [](const std::string& v) {
         strncpy(gConfig.sttUrl, v.c_str(), sizeof(gConfig.sttUrl) - 1);
@@ -595,11 +608,11 @@ static void toggleSetting(int idx) {
         storageSaveConfig(gConfig);
       });
       break;
-    case 16:
+    case 19:
       sdFormatConfirm = false;
       koreanFontBegin();
       break;
-    case 17:
+    case 20:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -607,7 +620,7 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 18:
+    case 21:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;

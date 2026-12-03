@@ -519,7 +519,7 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Scan", showAllBeacons ? "Filter:All" : "Filter:HID", "Home", "Pair");
+  uiDrawBottomBar(r, "Scan", showAllBeacons ? "Filter:All" : "Filter:HID", "Back", "Pair");
 }
 
 void handleBluetoothTap(GfxRenderer& r, int x, int y) {
@@ -527,7 +527,7 @@ void handleBluetoothTap(GfxRenderer& r, int x, int y) {
   if (bar >= 0) {
     if (bar == 0) { bleKbdStartScan(); }
     else if (bar == 1) { showAllBeacons = !showAllBeacons; bleKbdStartScan(); }
-    else if (bar == 2) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+    else if (bar == 2) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
     else if (bar == 3) { connectSelected(bleSel); }
     return;
   }
@@ -555,7 +555,7 @@ void handleBluetoothKey(const KeyEvent& ev) {
   int sz = (int)scannedDevs.size();
   xSemaphoreGive(bleMutex);
 
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_UP && sz > 0) {
     bleSel = (bleSel + sz - 1) % sz;
     gScreenDirty = true;

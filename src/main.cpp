@@ -138,9 +138,6 @@ static void cycleTopLevelApp(int delta) {
     AppScreen::PEPE_CHAT,
     AppScreen::NOTES_LIST,
     AppScreen::BUS_ARRIVAL,
-    AppScreen::TAILSCALE,
-    AppScreen::WIFI,
-    AppScreen::BLUETOOTH,
     AppScreen::SD_APPS,
     AppScreen::SETTINGS
   };
@@ -161,6 +158,10 @@ static void dispatchTap(int x, int y) {
   }
   if (quickSettingsIsOpen()) {
     handleQuickSettingsTap(gRenderer, x, y);
+    return;
+  }
+  if (voiceNoteOverlayActive()) {
+    handleVoiceNoteOverlayTap(gRenderer, x, y);
     return;
   }
   // Official Sticky gesture: Tap Status Bar on any app -> Go Home!
@@ -253,6 +254,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
       case AppScreen::SUDOKU:
         return;  // Avoid accidental puzzle exit from finger drag on the 9x9 grid
       case AppScreen::OTA_UPDATE:
+      case AppScreen::WIFI:
+      case AppScreen::TAILSCALE:
+      case AppScreen::BLUETOOTH:
         if (isRight) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
         return;
       case AppScreen::VOICE_NOTE:
@@ -326,6 +330,10 @@ static void renderCurrentScreen() {
 
   if (quickSettingsIsOpen()) {
     drawQuickSettings(gRenderer, gGpio);
+  }
+
+  if (voiceNoteOverlayActive()) {
+    drawVoiceNoteOverlay(gRenderer);
   }
 
   if (gTextInput.isOpen()) {
@@ -456,7 +464,11 @@ static void pollPhysicalButtons() {
       screensaverNoteActivity();
       quickSettingsClose();
       if (gTextInput.isOpen()) gTextInput.close();
-      voiceNoteStartRecording(true);
+      if (gScreen == AppScreen::PEPE_CHAT) {
+        voiceNoteStartInlineForChat(true);
+      } else {
+        voiceNoteStartRecording(true);
+      }
     }
   } else if (pwrDownMs != 0) {
     unsigned long held = millis() - pwrDownMs;

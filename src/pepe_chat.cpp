@@ -923,6 +923,24 @@ void pepeChatOpenWithUrl(const char* url) {
   gScreenDirty = true;
 }
 
+void pepeChatShowToast(const std::string& msg) {
+  showToast(msg);
+}
+
+void pepeChatAppendDraft(const std::string& text) {
+  if (text.empty()) return;
+  xSemaphoreTake(pepeMutex, portMAX_DELAY);
+  draftIme.commit(draftText);
+  if (!draftText.empty() && draftText.back() != ' ' && draftText.back() != '\n') {
+    draftText.push_back(' ');
+  }
+  draftText += text;
+  if (draftText.size() > 480) draftText.resize(480);
+  xSemaphoreGive(pepeMutex);
+  chatScrollLines = 0;
+  gScreenDirty = true;
+}
+
 void pepeChatLoop() {
   if (gScreen != AppScreen::PEPE_CHAT && gScreen != AppScreen::PEPE_ROOMS) return;
   if (pepeUiDirty) {
@@ -1052,10 +1070,18 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   // Reserve bottom space for:
   // 1) bottom action bar (BOTTOM_BAR_H)
-  // 2) optional draft/toast/activity bar (26 px)
+  // 2) optional draft/toast/activity bar (expands 1..3 lines for voice/typed drafts)
   // 3) optional approval/plan card (66 px)
   int bottomY = sh - BOTTOM_BAR_H;
-  const int infoBarH = 24;
+  std::vector<VisualLine> draftLines;
+  if (!draftSnap.empty()) {
+    std::string fullDraft = (draftKoreanMode ? "[KR] > " : "> ") + draftSnap + "_";
+    wrapUtf8Paragraph(fullDraft, sw - 16, false, draftLines);
+    if (draftLines.size() > 3) {
+      draftLines.erase(draftLines.begin(), draftLines.end() - 3);
+    }
+  }
+  const int infoBarH = draftLines.empty() ? 24 : ((int)draftLines.size() * 20 + 8);
   bottomY -= infoBarH;
 
   bool hasDecisionCard = apprSnap.active || !planSnap.empty();
@@ -1141,29 +1167,35 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  // Info / Live Draft bar
+  // Info / Live Draft bar (expands 1..3 lines when voice/typed draft is present)
   int iy = sh - BOTTOM_BAR_H - infoBarH;
   r.drawLine(0, iy, sw - 1, iy, tc);
-  std::string infoLine;
-  if (!draftSnap.empty()) {
-    infoLine = (draftKoreanMode ? "[KR] > " : "> ") + draftSnap + "_";
-  } else if (!toastSnap.empty()) {
-    infoLine = "* " + toastSnap;
-  } else if (streamingSnap) {
-    infoLine = "Working...";
-    if (!toolSnap.empty()) infoLine += " | " + toolSnap;
-    if (queuedSnap > 0) infoLine += " | Q:" + std::to_string(queuedSnap);
+  if (!draftLines.empty()) {
+    r.drawLine(0, iy + 1, sw - 1, iy + 1, tc);
+    for (size_t li = 0; li < draftLines.size(); li++) {
+      drawUtf8Mono(r, 8, iy + 5 + (int)li * 20, draftLines[li].text.c_str(), sw - 16, tc);
+    }
   } else {
-    infoLine = statusSnap;
-    if (chatScrollLines > 0) infoLine += " | Scroll +" + std::to_string(chatScrollLines);
+    std::string infoLine;
+    if (!toastSnap.empty()) {
+      infoLine = "* " + toastSnap;
+    } else if (streamingSnap) {
+      infoLine = "Working...";
+      if (!toolSnap.empty()) infoLine += " | " + toolSnap;
+      if (queuedSnap > 0) infoLine += " | Q:" + std::to_string(queuedSnap);
+    } else {
+      infoLine = statusSnap;
+      if (chatScrollLines > 0) infoLine += " | Scroll +" + std::to_string(chatScrollLines);
+    }
+    drawUtf8Mono(r, 8, iy + 4, infoLine.c_str(), sw - 16, tc);
   }
-  drawUtf8Mono(r, 8, iy + 4, infoLine.c_str(), sw - 16, tc);
 
   // Bottom bar
   if (hasDecisionCard) {
     uiDrawBottomBar(r, "Allow", "Deny", "Rooms", "Home");
   } else {
-    uiDrawBottomBar(r, "Send", streamingSnap ? "Stop" : "Reload", "Rooms", "Home");
+    const char* b1 = streamingSnap ? "Stop" : (!draftLines.empty() ? "Clear" : "Reload");
+    uiDrawBottomBar(r, "Send", b1, "Rooms", "Home");
   }
 }
 
@@ -1220,10 +1252,39 @@ void handlePepeChatTap(GfxRenderer& r, int x, int y) {
       else if (bar == 3) { gScreen = AppScreen::HOME; gScreenDirty = true; }
     } else {
       if (bar == 0) {
-        openSendInput();
+        std::string toSend;
+        xSemaphoreTake(pepeMutex, portMAX_DELAY);
+        draftIme.commit(draftText);
+        toSend = draftText;
+        if (!toSend.empty()) draftText.clear();
+        xSemaphoreGive(pepeMutex);
+        if (!toSend.empty()) {
+          enqueuePepeCmd(PepeCmdType::SEND, toSend);
+          chatScrollLines = 0;
+          gScreenDirty = true;
+        } else {
+          openSendInput();
+        }
       } else if (bar == 1) {
-        if (streamingSnap) enqueuePepeCmd(PepeCmdType::STOP);
-        else { pepeReconnectReq = true; pepeChatEnsureConnected(); showToast("Reconnecting..."); }
+        if (streamingSnap) {
+          enqueuePepeCmd(PepeCmdType::STOP);
+        } else {
+          bool hadDraft = false;
+          xSemaphoreTake(pepeMutex, portMAX_DELAY);
+          if (!draftText.empty() || draftIme.hasComposition()) {
+            draftIme.reset();
+            draftText.clear();
+            hadDraft = true;
+          }
+          xSemaphoreGive(pepeMutex);
+          if (hadDraft) {
+            gScreenDirty = true;
+          } else {
+            pepeReconnectReq = true;
+            pepeChatEnsureConnected();
+            showToast("Reconnecting...");
+          }
+        }
       } else if (bar == 2) {
         gScreen = AppScreen::PEPE_ROOMS;
         gScreenDirty = true;
@@ -1242,8 +1303,8 @@ void handlePepeChatTap(GfxRenderer& r, int x, int y) {
     return;
   }
 
-  // Tap info/draft bar -> Send OSK
-  if (y >= r.getScreenHeight() - BOTTOM_BAR_H - 28 && y < r.getScreenHeight() - BOTTOM_BAR_H) {
+  // Tap info/draft bar -> Open OSK to edit or compose
+  if (y >= r.getScreenHeight() - BOTTOM_BAR_H - 68 && y < r.getScreenHeight() - BOTTOM_BAR_H) {
     openSendInput();
     return;
   }

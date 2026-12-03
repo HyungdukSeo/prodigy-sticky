@@ -428,7 +428,7 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
   const char* b3 = tailscaleIsConnected()
                        ? "SSH Peer"
                        : (resetConfirmPending ? "Confirm!" : "Reset");
-  uiDrawBottomBar(r, b0, b1, "Home", b3);
+  uiDrawBottomBar(r, b0, b1, "Back", b3);
 }
 
 void handleTailscaleTap(GfxRenderer& r, int x, int y) {
@@ -449,7 +449,7 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
       }
     } else if (bar == 2) {
       resetConfirmPending = false;
-      gScreen = AppScreen::HOME;
+      gScreen = AppScreen::SETTINGS;
       gScreenDirty = true;
     } else if (bar == 3) {
       if (tailscaleIsConnected()) {
@@ -496,7 +496,7 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
 
 void handleTailscaleKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
-  if (ev.hidCode == HID_KEY_ESCAPE) { resetConfirmPending = false; gScreen = AppScreen::HOME; gScreenDirty = true; }
+  if (ev.hidCode == HID_KEY_ESCAPE) { resetConfirmPending = false; gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_UP) {
     if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
     if (!peerRows.empty()) peerSel = (peerSel + (int)peerRows.size() - 1) % (int)peerRows.size();

@@ -2,6 +2,7 @@
 #include "ui_core.h"
 #include "korean_font.h"
 #include "notes_app.h"
+#include "pepe_chat.h"
 #include "rtc_clock.h"
 #include "storage_mgr.h"
 #include "wifi_mgr.h"
@@ -52,6 +53,7 @@ static volatile bool cancelRecRequested = false;
 static volatile bool recTaskRunning = false;
 static volatile bool sttTaskRunning = false;
 static volatile bool pushToTalkActive = false;
+static volatile bool inlineChatMode = false;
 
 static uint8_t* wavBuf = nullptr;   // PSRAM buffer: [0..43]=WAV header, [44..]=16kHz 16-bit mono PCM
 static volatile size_t wavPcmBytes = 0;
@@ -64,6 +66,8 @@ static std::string vStatus = "Hold AI button and speak (Korean / English)";
 static std::string vTranscript;
 static std::string vSavedFilename;
 static bool pendingSaveToNotes = false;
+static bool pendingPasteToChat = false;
+static bool pendingChatError = false;
 
 // ===========================================================================
 // Crisp Piezo Buzzer Feedback (GPIO 48)
@@ -243,6 +247,7 @@ static void voiceRecTask(void*) {
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
     vState = VoiceState::ERROR;
     vStatus = "Too short (<0.4s) - Hold AI button while speaking";
+    if (inlineChatMode) pendingChatError = true;
     if (voiceMutex) xSemaphoreGive(voiceMutex);
     gScreenDirty = true;
     vTaskDelete(nullptr);
@@ -566,11 +571,17 @@ static void voiceSttTask(void*) {
   if (ok && !text.empty()) {
     vTranscript = text;
     vState = VoiceState::DONE;
-    vStatus = "Transcribed! Saving to Notes...";
-    pendingSaveToNotes = true;
+    if (inlineChatMode) {
+      vStatus = "Pasting to PePe Chat...";
+      pendingPasteToChat = true;
+    } else {
+      vStatus = "Transcribed! Saving to Notes...";
+      pendingSaveToNotes = true;
+    }
   } else {
     vState = VoiceState::ERROR;
     vStatus = errMsg.empty() ? "No speech detected" : errMsg;
+    if (inlineChatMode) pendingChatError = true;
   }
   if (voiceMutex) xSemaphoreGive(voiceMutex);
 
@@ -622,12 +633,16 @@ bool voiceNoteIsBusy() {
   return recTaskRunning || sttTaskRunning;
 }
 
-void voiceNoteStartRecording(bool pushToTalk) {
+static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
   if (recTaskRunning || sttTaskRunning) return;
 
   if (!wavBuf) {
     wavBuf = (uint8_t*)heap_caps_malloc(VOICE_BUF_TOTAL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!wavBuf) {
+      if (inlineForChat) {
+        pepeChatShowToast("PSRAM audio buffer error");
+        return;
+      }
       if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
       vState = VoiceState::ERROR;
       vStatus = "PSRAM audio buffer alloc failed";
@@ -638,7 +653,8 @@ void voiceNoteStartRecording(bool pushToTalk) {
     }
   }
 
-  if (gScreen != AppScreen::VOICE_NOTE) {
+  inlineChatMode = inlineForChat;
+  if (!inlineForChat && gScreen != AppScreen::VOICE_NOTE) {
     prevScreen = (gScreen == AppScreen::SCREENSAVER) ? AppScreen::HOME : gScreen;
   }
 
@@ -647,8 +663,12 @@ void voiceNoteStartRecording(bool pushToTalk) {
   vTranscript.clear();
   vSavedFilename.clear();
   pendingSaveToNotes = false;
-  vStatus = pushToTalk ? "Listening... Release AI button to save"
-                       : "Listening... Tap 'Stop' when finished";
+  pendingPasteToChat = false;
+  pendingChatError = false;
+  vStatus = inlineForChat
+                ? "Listening (KR/EN)... Release AI button"
+                : (pushToTalk ? "Listening... Release AI button to save"
+                              : "Listening... Tap 'Stop' when finished");
   if (voiceMutex) xSemaphoreGive(voiceMutex);
 
   stopRecRequested = false;
@@ -659,7 +679,9 @@ void voiceNoteStartRecording(bool pushToTalk) {
   recStartMs = millis();
   lastRecUiMs = recStartMs;
 
-  gScreen = AppScreen::VOICE_NOTE;
+  if (!inlineForChat) {
+    gScreen = AppScreen::VOICE_NOTE;
+  }
   gScreenDirty = true;
 
   voiceBeep(2200, 45);
@@ -671,9 +693,22 @@ void voiceNoteStartRecording(bool pushToTalk) {
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
     vState = VoiceState::ERROR;
     vStatus = "Failed to start mic task";
+    if (inlineChatMode) pendingChatError = true;
     if (voiceMutex) xSemaphoreGive(voiceMutex);
     gScreenDirty = true;
   }
+}
+
+void voiceNoteStartRecording(bool pushToTalk) {
+  startRecordingInternal(pushToTalk, false);
+}
+
+void voiceNoteStartInlineForChat(bool pushToTalk) {
+  startRecordingInternal(pushToTalk, true);
+}
+
+bool voiceNoteOverlayActive() {
+  return inlineChatMode && (vState == VoiceState::RECORDING || vState == VoiceState::TRANSCRIBING);
 }
 
 void voiceNoteStopAndTranscribe() {
@@ -705,12 +740,46 @@ void voiceNoteRetryTranscribe() {
 
 void voiceNoteLoop() {
   // Periodic E-Ink timer/meter update while recording (~1.2s cadence)
-  if (vState == VoiceState::RECORDING && gScreen == AppScreen::VOICE_NOTE) {
+  if (vState == VoiceState::RECORDING && (gScreen == AppScreen::VOICE_NOTE || inlineChatMode)) {
     unsigned long now = millis();
     if (now - lastRecUiMs >= 1200) {
       lastRecUiMs = now;
       gScreenDirty = true;
     }
+  }
+
+  // Inline PePe Chat mode: paste transcribed Korean/English directly into chat draft box!
+  if (pendingPasteToChat) {
+    std::string txt;
+    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+    pendingPasteToChat = false;
+    txt = vTranscript;
+    inlineChatMode = false;
+    vState = VoiceState::IDLE;
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
+
+    if (!txt.empty()) {
+      pepeChatAppendDraft(txt);
+      voiceBeep(2400, 35);
+      delay(35);
+      voiceBeep(2800, 45);
+    }
+    gScreenDirty = true;
+    return;
+  }
+
+  // Inline PePe Chat mode error: dismiss popup & show clean toast on chat screen
+  if (pendingChatError) {
+    std::string err;
+    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+    pendingChatError = false;
+    err = vStatus;
+    inlineChatMode = false;
+    vState = VoiceState::IDLE;
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
+    pepeChatShowToast(err);
+    gScreenDirty = true;
+    return;
   }
 
   // Save completed transcript to microSD /prodigy/notes/ on main task (100% SPI-safe!)
@@ -755,6 +824,67 @@ void voiceNoteLoop() {
       gScreenDirty = true;
     }
   }
+}
+
+// ===========================================================================
+// Compact Floating Recording / Transcribing Popup Overlay (for PePe AI Chat)
+// ===========================================================================
+
+void drawVoiceNoteOverlay(GfxRenderer& r) {
+  if (!voiceNoteOverlayActive()) return;
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+
+  int pw = sw - 48;
+  if (pw > 400) pw = 400;
+  int ph = 118;
+  int px = (sw - pw) / 2;
+  int py = sh - BOTTOM_BAR_H - ph - 38;
+  if (py < STATUS_BAR_H + 20) py = STATUS_BAR_H + 20;
+
+  // Crisp double-bordered modal popup
+  uiFillRect(r, px, py, pw, ph, !tc);
+  r.drawRect(px, py, pw, ph, tc);
+  r.drawRect(px + 1, py + 1, pw - 2, ph - 2, tc);
+  r.drawRect(px + 2, py + 2, pw - 4, ph - 4, tc);
+
+  if (vState == VoiceState::RECORDING) {
+    float secs = (float)wavPcmBytes / (VOICE_SAMPLE_RATE * 2);
+    // Inverted REC badge on left
+    uiFillRect(r, px + 14, py + 14, 112, 30, tc);
+    char recStr[24];
+    snprintf(recStr, sizeof(recStr), "REC %04.1fs", secs);
+    uiText(r, FONT_UI, px + 20, py + 20, recStr, 100, !tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_UI, px + 136, py + 20, "Listening (KR/EN)", pw - 150, tc, EpdFontFamily::BOLD);
+
+    // Live audio level meter bar
+    int barX = px + 14;
+    int barY = py + 54;
+    int barW = pw - 28;
+    int barH = 18;
+    r.drawRect(barX, barY, barW, barH, tc);
+    r.drawRect(barX + 1, barY + 1, barW - 2, barH - 2, tc);
+    int fillW = ((barW - 6) * liveMicLevel) / 100;
+    if (fillW > 0) uiFillRect(r, barX + 3, barY + 3, fillW, barH - 6, tc);
+
+    uiText(r, FONT_SMALL, px + 14, py + 84,
+           "Release AI button to paste into chat", pw - 28, tc);
+  } else {
+    uiText(r, FONT_BODY, px + 18, py + 26, "Transcribing (KR/EN)...", pw - 36, tc, EpdFontFamily::BOLD);
+    char sub[64];
+    snprintf(sub, sizeof(sub), "Via %s  ->  PePe Chat", voiceSttProviderLabel(gConfig.sttProvider));
+    uiText(r, FONT_SMALL, px + 18, py + 62, sub, pw - 36, tc);
+  }
+}
+
+bool handleVoiceNoteOverlayTap(GfxRenderer& r, int x, int y) {
+  (void)r; (void)x; (void)y;
+  if (!voiceNoteOverlayActive()) return false;
+  if (vState == VoiceState::RECORDING) {
+    voiceNoteStopAndTranscribe();
+  }
+  return true;
 }
 
 // ===========================================================================

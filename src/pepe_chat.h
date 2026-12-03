@@ -14,6 +14,10 @@ const char* pepeChatStatusShort();
 // Save a pairing URL (e.g. http://host:port/?k=KEY), switch to PEPE_CHAT, and connect
 void pepeChatOpenWithUrl(const char* url);
 
+// Paste transcribed voice text directly into PePe Chat draft box (or show status toast)
+void pepeChatAppendDraft(const std::string& text);
+void pepeChatShowToast(const std::string& msg);
+
 // Screens
 void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio);
 void handlePepeChatTap(GfxRenderer& r, int x, int y);

@@ -232,7 +232,7 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Scan", "Manual", "Home", "Connect");
+  uiDrawBottomBar(r, "Scan", "Manual", "Back", "Connect");
 }
 
 void handleWifiTap(GfxRenderer& r, int x, int y) {
@@ -246,7 +246,7 @@ void handleWifiTap(GfxRenderer& r, int x, int y) {
           beginConnect(ssid, pw);
         });
       });
-    } else if (bar == 2) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+    } else if (bar == 2) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
     else if (bar == 3) { selectAp(apSel); }
     return;
   }
@@ -268,7 +268,7 @@ void handleWifiTap(GfxRenderer& r, int x, int y) {
 
 void handleWifiKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_UP && !apList.empty()) {
     apSel = (apSel + (int)apList.size() - 1) % (int)apList.size();
     gScreenDirty = true;
