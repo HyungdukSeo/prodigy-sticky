@@ -17,6 +17,7 @@
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -930,6 +931,8 @@ void otaUpdateLoop() {
     socklen_t clen = sizeof(cli);
     int cfd = accept(listenFd, (struct sockaddr*)&cli, &clen);
     if (cfd >= 0) {
+      int one = 1;
+      setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       int flags = fcntl(cfd, F_GETFL, 0);
       if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
       clientFd = cfd;
@@ -976,9 +979,9 @@ void otaUpdateLoop() {
   }
 
   if (clientState == HttpClientState::STREAM_UPLOAD) {
-    // Drain multiple chunks per loop tick for fast upload over Tailscale/Wi-Fi
+    // Drain chunks aggressively per loop tick for fast upload over Tailscale/Wi-Fi
     size_t cap = uploadBuf ? uploadBufCap : 0;
-    for (int iter = 0; iter < 8 && clientState == HttpClientState::STREAM_UPLOAD; iter++) {
+    for (int iter = 0; iter < 32 && clientState == HttpClientState::STREAM_UPLOAD; iter++) {
       if (uploadBufUsed >= cap) {
         flushUploadBufToSd();
         if (uploadBufUsed >= cap) break;  // E-Ink is refreshing, wait for next tick

@@ -1,5 +1,6 @@
 #include "ble_kbd.h"
 #include "ui_core.h"
+#include "ota_update.h"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
@@ -402,7 +403,7 @@ void bleKbdLoop() {
     return;
   }
 
-  if (!bleConnected && !bleConnecting && !isScanning && !connectTaskHandle) {
+  if (!bleConnected && !bleConnecting && !isScanning && !connectTaskHandle && !otaServerIsRunning()) {
     if (millis() - lastReconnectMs >= reconnectDelayMs) {
       xSemaphoreTake(bleMutex, portMAX_DELAY);
       int cnt = nvsKbCountLocked();
@@ -415,7 +416,7 @@ void bleKbdLoop() {
           targetAddrType = t;
           pendingConnect = true;
           reconnectIdx = (reconnectIdx + 1) % cnt;
-          reconnectDelayMs = (reconnectDelayMs < 60000) ? (reconnectDelayMs * 2) : 60000;
+          reconnectDelayMs = (reconnectDelayMs < 120000) ? (reconnectDelayMs * 2) : 120000;
         }
       }
       xSemaphoreGive(bleMutex);
