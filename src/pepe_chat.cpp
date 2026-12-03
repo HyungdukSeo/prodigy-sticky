@@ -1044,11 +1044,11 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   // Sub-header bar: Room title (with Korean UTF-8 support!) + activity
   const int subBarY = STATUS_BAR_H;
-  const int subBarH = 26;
+  const int subBarH = 28;
   r.drawLine(0, subBarY + subBarH - 1, sw - 1, subBarY + subBarH - 1, tc);
   std::string roomHeader = titleSnap;
   if (!agentSnap.empty()) roomHeader = "[" + agentSnap + "] " + roomHeader;
-  drawUtf8Mono(r, 8, subBarY + 5, roomHeader.c_str(), sw - 16, tc);
+  drawUtf8Mono(r, 8, subBarY + 6, roomHeader.c_str(), sw - 16, tc);
 
   // Reserve bottom space for:
   // 1) bottom action bar (BOTTOM_BAR_H)
@@ -1065,7 +1065,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
   // Build visual lines
   const int chatTop = subBarY + subBarH + 4;
   const int chatH = bottomY - chatTop - 2;
-  const int lineH = 20;
+  const int lineH = 21;
   const int maxVisRows = (chatH > lineH) ? (chatH / lineH) : 1;
   const int maxPx = sw - 16;
 
@@ -1401,7 +1401,7 @@ void drawPepeRoomsScreen(GfxRenderer& r, HalGPIO& gpio) {
   uiDrawStatusBar(r, gpio, hdr);
 
   const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 44;
+  const int lineH = 46;
   int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
 
@@ -1426,12 +1426,12 @@ void drawPepeRoomsScreen(GfxRenderer& r, HalGPIO& gpio) {
       std::string line1 = (rm.pinned ? "* " : "");
       if (rm.id == curIdSnap) line1 += "> ";
       line1 += rm.title.empty() ? rm.id : rm.title;
-      drawUtf8Mono(r, 12, y + 4, line1.c_str(), sw - 24, sel ? !tc : tc);
+      drawUtf8Mono(r, 12, y + 5, line1.c_str(), sw - 24, sel ? !tc : tc);
 
       std::string line2 = rm.agent.empty() ? "AI" : rm.agent;
       if (rm.streaming) line2 += "  [WORKING]";
       if (rm.id == curIdSnap) line2 += "  [OPEN]";
-      uiText(r, FONT_SMALL, 14, y + 24, line2.c_str(), sw - 28, sel ? !tc : tc);
+      uiText(r, FONT_SMALL, 14, y + 25, line2.c_str(), sw - 28, sel ? !tc : tc);
     }
   }
 
@@ -1460,7 +1460,7 @@ void handlePepeRoomsTap(GfxRenderer& r, int x, int y) {
   }
 
   const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 44;
+  const int lineH = 46;
   int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
   int startIdx = (roomListSel >= maxVis) ? (roomListSel - maxVis + 1) : 0;

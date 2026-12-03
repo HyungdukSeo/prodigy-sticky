@@ -180,26 +180,34 @@ uint32_t nextUtf8Codepoint(const char*& ptr) {
   return '?';
 }
 
-static void draw16x16(GfxRenderer& r, int x, int y, const uint8_t* g, bool black) {
+static void draw16x16Scaled(GfxRenderer& r, int x, int y, const uint8_t* g, bool black, int scale) {
   int sw = r.getScreenWidth();
   int sh = r.getScreenHeight();
+  if (scale < 1) scale = 1;
   for (int row = 0; row < 16; row++) {
-    int py = y + row;
-    if (py < 0 || py >= sh) continue;
     uint16_t bits = ((uint16_t)g[row * 2] << 8) | g[row * 2 + 1];
     if (!bits) continue;
+    int pyBase = y + row * scale;
     for (int col = 0; col < 16; col++) {
       if (bits & (0x8000 >> col)) {
-        int px = x + col;
-        if (px >= 0 && px < sw) r.drawPixel(px, py, black);
+        int pxBase = x + col * scale;
+        for (int sy = 0; sy < scale; sy++) {
+          int py = pyBase + sy;
+          if (py < 0 || py >= sh) continue;
+          for (int sx = 0; sx < scale; sx++) {
+            int px = pxBase + sx;
+            if (px >= 0 && px < sw) r.drawPixel(px, py, black);
+          }
+        }
       }
     }
   }
 }
 
-int drawMonoCodepoint(GfxRenderer& r, int x, int y, uint32_t cp, bool black) {
+int drawMonoCodepointScaled(GfxRenderer& r, int x, int y, uint32_t cp, bool black, int scale) {
   int sw = r.getScreenWidth();
   int sh = r.getScreenHeight();
+  if (scale < 1) scale = 1;
 
   // Hangul Jamo or Syllable from SD PSRAM font
   if (hangulBuf) {
@@ -210,43 +218,55 @@ int drawMonoCodepoint(GfxRenderer& r, int x, int y, uint32_t cp, bool black) {
       g = hangulBuf + (JAMO_COUNT + (cp - SYL_START)) * GLYPH_BYTES;
     }
     if (g) {
-      draw16x16(r, x, y, g, black);
-      return 16;
+      draw16x16Scaled(r, x, y, g, black, scale);
+      return 16 * scale;
     }
   }
 
-  // ASCII 8x16 (each 8x8 row drawn 2px tall at y+1..y+16 for crisp readability)
+  // ASCII 8x16 scaled (each 8x8 row drawn 2*scale px tall)
   if (cp < 0x20 || cp > 0x7E) cp = '?';
   const uint8_t* rows = FONT8X8[cp - 0x20];
   for (int row = 0; row < 8; row++) {
     uint8_t bits = rows[row];
     if (!bits) continue;
-    int py0 = y + row * 2;
-    int py1 = py0 + 1;
+    int pyBase = y + row * 2 * scale;
     for (int col = 0; col < 8; col++) {
       if (bits & (0x80 >> col)) {
-        int px = x + col;
-        if (px >= 0 && px < sw) {
-          if (py0 >= 0 && py0 < sh) r.drawPixel(px, py0, black);
-          if (py1 >= 0 && py1 < sh) r.drawPixel(px, py1, black);
+        int pxBase = x + col * scale;
+        for (int sy = 0; sy < 2 * scale; sy++) {
+          int py = pyBase + sy;
+          if (py < 0 || py >= sh) continue;
+          for (int sx = 0; sx < scale; sx++) {
+            int px = pxBase + sx;
+            if (px >= 0 && px < sw) r.drawPixel(px, py, black);
+          }
         }
       }
     }
   }
-  return 8;
+  return 8 * scale;
 }
 
-int drawUtf8Mono(GfxRenderer& r, int x, int y, const char* utf8, int maxW, bool black) {
+int drawMonoCodepoint(GfxRenderer& r, int x, int y, uint32_t cp, bool black) {
+  return drawMonoCodepointScaled(r, x, y, cp, black, 1);
+}
+
+int drawUtf8MonoScaled(GfxRenderer& r, int x, int y, const char* utf8, int maxW, bool black, int scale) {
   if (!utf8) return 0;
+  if (scale < 1) scale = 1;
   int cx = x;
   const char* p = utf8;
   while (*p) {
     uint32_t cp = nextUtf8Codepoint(p);
     if (cp == 0) break;
-    int adv = (cp >= 0x3131 && cp <= 0xD7A3 && hangulBuf) ? 16 : 8;
+    int adv = ((cp >= 0x3131 && cp <= 0xD7A3 && hangulBuf) ? 16 : 8) * scale;
     if (maxW > 0 && (cx - x + adv) > maxW) break;
-    drawMonoCodepoint(r, cx, y, cp, black);
+    drawMonoCodepointScaled(r, cx, y, cp, black, scale);
     cx += adv;
   }
   return cx - x;
+}
+
+int drawUtf8Mono(GfxRenderer& r, int x, int y, const char* utf8, int maxW, bool black) {
+  return drawUtf8MonoScaled(r, x, y, utf8, maxW, black, 1);
 }

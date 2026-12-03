@@ -14,10 +14,9 @@
    - ESP32-S3 온디바이스에서 `ts2021` + WireGuard + STUN/DISCO + DERP 릴레이로 Tailnet(`100.x.y.z`) 직접 접속.
    - **Auth Key (`tskey-auth-...`)** 또는 **무키 인터랙티브 로그인(QR 코드 화면 표시 → 스마트폰 승인)** 모두 지원.
    - Tailnet 피어 목록 조회, 원탭 SSH 연결, 및 **클라이언트 Exit Node 지정/해제** (`Set Exit` / `Clr Exit` 또는 BLE 키보드 `X`, 선택 시 Terminal·Browser 외부 트래픽이 WireGuard `wg0`를 통해 지정된 Exit Node로 라우팅되며 재부팅 후에도 자동 유지).
-4. **PePe AI Chat 네이티브 클라이언트 + 브라우저**
-   - **PePe AI Chat 네이티브 앱**: 별도 Companion 서버 없이 `http://<Tailscale-IP>:17810/?k=...` 서버에 직접 연결(`/events` 실시간 SSE 스트리밍 + `/api/cmd` 메시지 전송·중지·도구/계획 승인·대화방 전환, 한글 UTF-8 줄바꿈 및 BLE 키보드 즉시 입력 지원).
-   - **Remote Chromium 모드 (Companion 브리지)**: Tailscale/LAN 내부 PC·서버에서 [`companion/server.py`](companion/server.py)를 실행하면, 실제 Headless Chromium 화면을 800×480 E-Ink 1-bit 디더링 프레임으로 수신하고 터치 탭·스크롤 및 BLE 키보드 명령을 그대로 전달.
-   - **Lite HTML 모드 (온디바이스 단독)**: 별도 서버 없이 HTTP/HTTPS 페이지를 직접 파싱·렌더링(`301`/`302` 리다이렉트·쿠키 추적 및 PePe 페어링 URL 자동 감지 지원).
+4. **PePe AI Chat 네이티브 클라이언트 + 실시간 버스 도착 앱 (`Bus`)**
+   - **PePe AI Chat 네이티브 앱**: 별도 서버 없이 `http://<Tailscale-IP>:17810/?k=...` 서버에 직접 연결(`/events` 실시간 SSE 스트리밍 + `/api/cmd` 메시지 전송·중지·도구/계획 승인·대화방 전환, 한글 UTF-8 줄바꿈 및 2벌식 입력 지원).
+   - **Bus (가장 가까운 버스 정류장 도착 정보)**: 위치 기반 주변 정류장 자동 탐색(서울 OpenAPI / `m.bus.go.kr` 폴백) + 정류장명(한글)/ARS-ID 검색 + 실시간 도착 예정(45초 자동 갱신).
 5. **터미널 (SSH2 + Telnet, 최대 10개 프로필)**
    - `IP / Host`, `Port`, `ID`, `Password`, 프로토콜(`SSH2` / `Telnet`)을 최대 **10개**까지 `/prodigy/terminals.json`에 저장하고 원탭 접속.
    - `libssh2` (mbedTLS 백엔드) 기반 SSH2 + RFC854 Telnet + VT100/ANSI 에뮬레이터 + 240줄 스크롤백 + 터치 단축바(`Ctrl+C`, `Type Cmd`, `Tab/Esc`, `Close`).

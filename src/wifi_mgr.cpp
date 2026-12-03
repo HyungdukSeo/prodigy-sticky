@@ -224,11 +224,11 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
                ap.saved ? "[S] " : "",
                ap.encrypted ? "* " : "  ",
                ap.ssid.c_str());
-      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 92, sel ? !tc : tc);
+      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 96, sel ? !tc : tc);
 
       char rssiBuf[16];
       snprintf(rssiBuf, sizeof(rssiBuf), "%ddBm", ap.rssi);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf, sel ? !tc : tc);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf, sel ? !tc : tc, EpdFontFamily::REGULAR, 76);
     }
   }
 

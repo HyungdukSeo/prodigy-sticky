@@ -14,7 +14,8 @@ void uiText(GfxRenderer& r, int font, int x, int y, const char* text,
             int maxW = 0, bool black = true,
             EpdFontFamily::Style style = EpdFontFamily::REGULAR);
 void uiRightText(GfxRenderer& r, int font, int rightEdge, int y, const char* text,
-                 bool black = true, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
+                 bool black = true, EpdFontFamily::Style style = EpdFontFamily::REGULAR,
+                 int maxW = 0);
 void uiLine(GfxRenderer& r, int x1, int y1, int x2, int y2, bool state = true);
 void uiFillRect(GfxRenderer& r, int x, int y, int w, int h, bool state = true);
 int uiCenterY(GfxRenderer& r, int font, int rowTop, int rowH);

@@ -14,7 +14,6 @@ enum class AppScreen : uint8_t {
   TERMINAL_LIST,
   TERMINAL_EDIT,
   TERMINAL_SESSION,
-  BROWSER,
   TAILSCALE,
   WIFI,
   BLUETOOTH,
@@ -23,7 +22,9 @@ enum class AppScreen : uint8_t {
   PEPE_CHAT,
   PEPE_ROOMS,
   NOTES_LIST,
-  NOTES_EDIT
+  NOTES_EDIT,
+  BUS_ARRIVAL,
+  BUS_STOPS
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
@@ -88,6 +89,13 @@ struct ProdigyConfig {
 
   // Native PePe AI Chat (SSE + /api/cmd mobile protocol)
   char pepeUrl[256] = "http://100.64.0.1:17810/?k=";
+
+  // Real-Time Bus Arrivals (Seoul OpenAPI / m.bus.go.kr)
+  char busApiKey[128] = "";
+  char busArsId[16] = "";
+  char busStopName[64] = "";
+  double busLat = 0.0;
+  double busLon = 0.0;
 
   // Terminal profiles (up to 10)
   TerminalProfile terminals[MAX_TERMINAL_PROFILES];

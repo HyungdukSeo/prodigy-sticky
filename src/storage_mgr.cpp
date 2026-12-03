@@ -179,6 +179,13 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   const cJSON* rem = cJSON_GetObjectItemCaseSensitive(root, "browserRemoteMode");
   if (cJSON_IsBool(rem)) cfg.browserRemoteMode = cJSON_IsTrue(rem);
   copyStr(cfg.pepeUrl, sizeof(cfg.pepeUrl), root, "pepeUrl", "http://100.64.0.1:17810/?k=");
+  copyStr(cfg.busApiKey, sizeof(cfg.busApiKey), root, "busApiKey");
+  copyStr(cfg.busArsId, sizeof(cfg.busArsId), root, "busArsId");
+  copyStr(cfg.busStopName, sizeof(cfg.busStopName), root, "busStopName");
+  const cJSON* blat = cJSON_GetObjectItemCaseSensitive(root, "busLat");
+  if (cJSON_IsNumber(blat)) cfg.busLat = blat->valuedouble;
+  const cJSON* blon = cJSON_GetObjectItemCaseSensitive(root, "busLon");
+  if (cJSON_IsNumber(blon)) cfg.busLon = blon->valuedouble;
 
   copyStr(cfg.aiProvider, sizeof(cfg.aiProvider), root, "aiProvider", "claude");
 
@@ -215,6 +222,11 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddStringToObject(root, "browserHomeUrl", cfg.browserHomeUrl);
   cJSON_AddBoolToObject(root, "browserRemoteMode", cfg.browserRemoteMode);
   cJSON_AddStringToObject(root, "pepeUrl", cfg.pepeUrl);
+  cJSON_AddStringToObject(root, "busApiKey", cfg.busApiKey);
+  cJSON_AddStringToObject(root, "busArsId", cfg.busArsId);
+  cJSON_AddStringToObject(root, "busStopName", cfg.busStopName);
+  cJSON_AddNumberToObject(root, "busLat", cfg.busLat);
+  cJSON_AddNumberToObject(root, "busLon", cfg.busLon);
   cJSON_AddStringToObject(root, "aiProvider", cfg.aiProvider);
 
   cJSON* wifiArr = cJSON_CreateArray();

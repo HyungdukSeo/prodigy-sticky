@@ -211,11 +211,8 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   if (sdApps.empty()) {
     uiText(r, FONT_UI, 14, listTop + 16, "No .bin apps found in /apps/", sw - 28, tc, EpdFontFamily::BOLD);
-    uiText(r, FONT_SMALL, 14, listTop + 44,
-           "Copy any ESP32-S3 firmware .bin to /apps/ on microSD\n"
-           "(e.g. sticky-micronotes.bin, sticky-os.bin) to sideload.\n"
-           "Hold UP+DOWN on boot to return to Prodigy OS.",
-           sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 44, "Copy ESP32-S3 firmware .bin to /apps/ on microSD.", sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 66, "Hold UP+DOWN on boot to return to Prodigy OS.", sw - 28, tc);
   } else {
     int startIdx = (sdAppSel >= maxVis) ? (sdAppSel - maxVis + 1) : 0;
     for (int i = 0; i < maxVis && (startIdx + i) < (int)sdApps.size(); i++) {
@@ -228,11 +225,11 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
 
       char label[80];
       snprintf(label, sizeof(label), "%s%s", a.validHeader ? "" : "[!] ", a.filename.c_str());
-      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 100, sel ? !tc : tc);
+      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 108, sel ? !tc : tc);
 
       char sz[24];
       snprintf(sz, sizeof(sz), "%.1f KB", a.sizeBytes / 1024.0f);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), sz, sel ? !tc : tc);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), sz, sel ? !tc : tc, EpdFontFamily::REGULAR, 86);
     }
   }
 

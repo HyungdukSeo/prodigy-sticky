@@ -5,6 +5,7 @@
 #include "korean_font.h"
 #include "pepe_chat.h"
 #include "notes_app.h"
+#include "bus_app.h"
 #include "tailscale_mgr.h"
 
 #include <Arduino.h>
@@ -69,13 +70,18 @@ void uiText(GfxRenderer& r, int font, int x, int y, const char* text,
 }
 
 void uiRightText(GfxRenderer& r, int font, int rightEdge, int y, const char* text,
-                 bool black, EpdFontFamily::Style style) {
+                 bool black, EpdFontFamily::Style style, int maxW) {
   if (!text || !text[0]) return;
-  int tw = r.getTextWidth(font, text, style);
-  if (tw <= 0) tw = 24;
+  int avail = (maxW > 0) ? maxW : (rightEdge - 4);
+  if (avail <= 0) return;
+  std::string clipped = r.truncatedText(font, text, avail, style);
+  if (clipped.empty()) return;
+  int tw = r.getTextWidth(font, clipped.c_str(), style);
+  if (tw <= 0) tw = 16;
   int x = rightEdge - tw;
+  if (x < rightEdge - avail) x = rightEdge - avail;
   if (x < 4) x = 4;
-  uiText(r, font, x, y, text, rightEdge - x, black, style);
+  r.drawText(font, x, y, clipped.c_str(), black, style);
 }
 
 void uiLine(GfxRenderer& r, int x1, int y1, int x2, int y2, bool state) {
@@ -121,16 +127,6 @@ void uiDrawStatusBar(GfxRenderer& r, HalGPIO& gpio, const char* pageTitle) {
   const int sw = r.getScreenWidth();
   const bool tc = !gConfig.darkMode;
 
-  char titleBuf[64];
-  if (gScreen != AppScreen::HOME) {
-    snprintf(titleBuf, sizeof(titleBuf), "< %s", pageTitle ? pageTitle : "Prodigy");
-  } else {
-    snprintf(titleBuf, sizeof(titleBuf), "%s", pageTitle ? pageTitle : "Prodigy Sticky");
-  }
-
-  uiText(r, FONT_SMALL, 10, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H),
-         titleBuf, sw / 2 - 4, tc, EpdFontFamily::BOLD);
-
   // Right-side status badges: [WiFi] [TS] [KB] [HH:MM] [BAT%]
   char status[64];
   char hhmm[8];
@@ -143,7 +139,23 @@ void uiDrawStatusBar(GfxRenderer& r, HalGPIO& gpio, const char* pageTitle) {
            tailscaleIsConnected() ? "TS " : "",
            bleIsConnected() ? "KB " : "",
            hhmm, bat);
-  uiRightText(r, FONT_SMALL, sw - 8, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H), status, tc);
+
+  int rw = r.getTextWidth(FONT_SMALL, status);
+  if (rw > sw / 2) rw = sw / 2;
+  int leftMaxW = sw - rw - 24;
+  if (leftMaxW < 80) leftMaxW = 80;
+
+  char titleBuf[64];
+  if (gScreen != AppScreen::HOME) {
+    snprintf(titleBuf, sizeof(titleBuf), "< %s", pageTitle ? pageTitle : "Prodigy");
+  } else {
+    snprintf(titleBuf, sizeof(titleBuf), "%s", pageTitle ? pageTitle : "Prodigy Sticky");
+  }
+
+  uiText(r, FONT_SMALL, 10, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H),
+         titleBuf, leftMaxW, tc, EpdFontFamily::BOLD);
+  uiRightText(r, FONT_SMALL, sw - 8, uiCenterY(r, FONT_SMALL, 0, STATUS_BAR_H),
+              status, tc, EpdFontFamily::REGULAR, sw / 2);
   uiLine(r, 0, STATUS_BAR_H - 1, sw - 1, STATUS_BAR_H - 1, tc);
 }
 
@@ -232,15 +244,15 @@ struct HomeAppDef {
 
 static constexpr int HOME_APP_COUNT = 9;
 static const HomeAppDef HOME_APPS[HOME_APP_COUNT] = {
-  { "Terminal",  "SSH2 / Telnet (10)",  AppScreen::TERMINAL_LIST },
-  { "PePe Chat", "Native PePe AI Chat", AppScreen::PEPE_CHAT },
-  { "Notes",     "Memo & Checklist",    AppScreen::NOTES_LIST },
-  { "Browser",   "Chrome / Lite HTML",  AppScreen::BROWSER },
-  { "Tailscale", "VPN & Exit Node",     AppScreen::TAILSCALE },
-  { "Wi-Fi",     "AP Scan & Connect",   AppScreen::WIFI },
-  { "Bluetooth", "BLE Keyboard Host",   AppScreen::BLUETOOTH },
-  { "SD Apps",   "16GB Sideload OTA",   AppScreen::SD_APPS },
-  { "Settings",  "System & Prefs",      AppScreen::SETTINGS },
+  { "Terminal",  "SSH / Telnet",      AppScreen::TERMINAL_LIST },
+  { "PePe Chat", "AI Chat",           AppScreen::PEPE_CHAT },
+  { "Notes",     "Memo & Checklist",  AppScreen::NOTES_LIST },
+  { "Bus",       "Nearest Stop",      AppScreen::BUS_ARRIVAL },
+  { "Tailscale", "VPN / Exit Node",   AppScreen::TAILSCALE },
+  { "Wi-Fi",     "Scan & Connect",    AppScreen::WIFI },
+  { "Bluetooth", "BLE Keyboard",      AppScreen::BLUETOOTH },
+  { "SD Apps",   "SD Sideload",       AppScreen::SD_APPS },
+  { "Settings",  "System Prefs",      AppScreen::SETTINGS },
 };
 
 static void homeGridMetrics(GfxRenderer& r, int& cols, int& rows, int& gx, int& gy, int& cw, int& ch) {
@@ -291,7 +303,9 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
     if (i == 1) {
       snprintf(sub, sizeof(sub), "%s", pepeChatStatusShort());
     } else if (i == 2) {
-      snprintf(sub, sizeof(sub), "%d saved notes", notesCount());
+      snprintf(sub, sizeof(sub), "%d notes", notesCount());
+    } else if (i == 3) {
+      snprintf(sub, sizeof(sub), "%s", busStatusShort());
     } else if (i == 4) {
       snprintf(sub, sizeof(sub), "%s", tailscaleStatusShort());
     } else if (i == 5) {
@@ -301,24 +315,31 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
         snprintf(sub, sizeof(sub), "Disconnected");
       }
     } else if (i == 6) {
-      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Connected" : "Pair BLE KB");
+      snprintf(sub, sizeof(sub), "%s", bleIsConnected() ? "KB Ready" : "Pair KB");
     } else if (i == 7) {
-      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready (/apps)" : "No SD Card");
+      snprintf(sub, sizeof(sub), "%s", storageIsSdReady() ? "SD Ready" : "No SD");
     } else {
       snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
     }
 
-    int titleY = y + h / 2 - 18;
-    int subY = y + h / 2 + 6;
-    int tw = r.getTextWidth(FONT_UI, HOME_APPS[i].title, EpdFontFamily::BOLD);
-    int tx = x + (w - tw) / 2;
-    if (tx < x + 4) tx = x + 4;
-    uiText(r, FONT_UI, tx, titleY, HOME_APPS[i].title, w - 8, sel ? !tc : tc, EpdFontFamily::BOLD);
+    int th1 = r.getTextHeight(FONT_UI);
+    int th2 = r.getTextHeight(FONT_SMALL);
+    int gap = 6;
+    int blockH = th1 + gap + th2;
+    int titleY = y + (h - blockH) / 2;
+    int subY = titleY + th1 + gap;
 
-    int stw = r.getTextWidth(FONT_SMALL, sub);
+    std::string tClip = r.truncatedText(FONT_UI, HOME_APPS[i].title, w - 10, EpdFontFamily::BOLD);
+    int tw = r.getTextWidth(FONT_UI, tClip.c_str(), EpdFontFamily::BOLD);
+    int tx = x + (w - tw) / 2;
+    if (tx < x + 5) tx = x + 5;
+    r.drawText(FONT_UI, tx, titleY, tClip.c_str(), sel ? !tc : tc, EpdFontFamily::BOLD);
+
+    std::string sClip = r.truncatedText(FONT_SMALL, sub, w - 10);
+    int stw = r.getTextWidth(FONT_SMALL, sClip.c_str());
     int stx = x + (w - stw) / 2;
-    if (stx < x + 4) stx = x + 4;
-    uiText(r, FONT_SMALL, stx, subY, sub, w - 8, sel ? !tc : tc);
+    if (stx < x + 5) stx = x + 5;
+    r.drawText(FONT_SMALL, stx, subY, sClip.c_str(), sel ? !tc : tc);
   }
 
   uiDrawBottomBar(r, "Rotate", "Next", "Refresh", "Open");
@@ -382,16 +403,15 @@ static const char* SETTINGS_LABELS[] = {
   "Orientation",
   "Dark Mode",
   "PePe AI Chat URL",
-  "Browser Mode",
-  "Companion Server URL",
-  "Browser Home URL",
+  "Bus Stop (ARS-ID)",
+  "Bus API Key",
   "Tailscale Auto-Connect",
   "Korean SD Font",
   "Format microSD (FAT32)",
   "AI Button (Phase 2)",
   "Full Screen Refresh",
 };
-static constexpr int SETTINGS_COUNT = 12;
+static constexpr int SETTINGS_COUNT = 11;
 
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
@@ -403,11 +423,14 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   uiDrawStatusBar(r, gpio, "Settings");
 
   const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 38;
+  const int lineH = (sh >= 600) ? 42 : 36;
   int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
   int startIdx = 0;
   if (settingsSel >= maxVis) startIdx = settingsSel - maxVis + 1;
+
+  const int leftMaxW = sw * 48 / 100 - 16;
+  const int rightMaxW = sw * 48 / 100 - 12;
 
   for (int i = 0; i < maxVis && (startIdx + i) < SETTINGS_COUNT; i++) {
     int idx = startIdx + i;
@@ -416,7 +439,7 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
     int ty = uiCenterY(r, FONT_UI, y, lineH - 2);
 
     if (sel) uiFillRect(r, 6, y, sw - 12, lineH - 2, tc);
-    uiText(r, FONT_UI, 14, ty, SETTINGS_LABELS[idx], sw / 2 + 10, sel ? !tc : tc);
+    uiText(r, FONT_UI, 14, ty, SETTINGS_LABELS[idx], leftMaxW, sel ? !tc : tc);
 
     char val[64] = "";
     switch (idx) {
@@ -431,16 +454,16 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
         break;
       case 2: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
       case 3: strncpy(val, gConfig.pepeUrl, sizeof(val) - 1); break;
-      case 4: strcpy(val, gConfig.browserRemoteMode ? "Remote Chrome" : "Lite HTML"); break;
-      case 5: strncpy(val, gConfig.companionUrl, sizeof(val) - 1); break;
-      case 6: strncpy(val, gConfig.browserHomeUrl, sizeof(val) - 1); break;
-      case 7: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
-      case 8: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 9: strcpy(val, sdFormatConfirm ? "TAP AGAIN TO FORMAT!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 10: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
-      case 11: strcpy(val, "Tap to clear"); break;
+      case 4: strcpy(val, gConfig.busArsId[0] ? gConfig.busArsId : "Auto Nearest"); break;
+      case 5: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
+      case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
+      case 7: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 8: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 9: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
+      case 10: strcpy(val, "Tap to clear"); break;
     }
-    uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val, sel ? !tc : tc);
+    uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
+                sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
   }
 
   uiDrawBottomBar(r, "Up", "Down", "Home", "Toggle");
@@ -472,30 +495,29 @@ static void toggleSetting(int idx) {
       });
       break;
     case 4:
-      gConfig.browserRemoteMode = !gConfig.browserRemoteMode;
-      storageSaveConfig(gConfig);
+      gTextInput.open("Bus ARS-ID (empty=Auto Nearest)", gConfig.busArsId, false, [](const std::string& v) {
+        strncpy(gConfig.busArsId, v.c_str(), sizeof(gConfig.busArsId) - 1);
+        gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
+        gConfig.busStopName[0] = '\0';
+        storageSaveConfig(gConfig);
+      });
       break;
     case 5:
-      gTextInput.open("Companion Bridge URL", gConfig.companionUrl, false, [](const std::string& v) {
-        strncpy(gConfig.companionUrl, v.c_str(), sizeof(gConfig.companionUrl) - 1);
+      gTextInput.open("Seoul Bus OpenAPI Key", gConfig.busApiKey, false, [](const std::string& v) {
+        strncpy(gConfig.busApiKey, v.c_str(), sizeof(gConfig.busApiKey) - 1);
+        gConfig.busApiKey[sizeof(gConfig.busApiKey) - 1] = '\0';
         storageSaveConfig(gConfig);
       });
       break;
     case 6:
-      gTextInput.open("Browser Home URL (AI Web)", gConfig.browserHomeUrl, false, [](const std::string& v) {
-        strncpy(gConfig.browserHomeUrl, v.c_str(), sizeof(gConfig.browserHomeUrl) - 1);
-        storageSaveConfig(gConfig);
-      });
-      break;
-    case 7:
       gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
       storageSaveConfig(gConfig);
       break;
-    case 8:
+    case 7:
       sdFormatConfirm = false;
       koreanFontBegin();
       break;
-    case 9:
+    case 8:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -503,13 +525,13 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 10:
+    case 9:
       sdFormatConfirm = false;
       if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
       else strcpy(gConfig.aiProvider, "claude");
       storageSaveConfig(gConfig);
       break;
-    case 11:
+    case 10:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;
@@ -527,7 +549,7 @@ void handleSettingsTap(GfxRenderer& r, int x, int y) {
     return;
   }
   const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 38;
+  const int lineH = (r.getScreenHeight() >= 600) ? 42 : 36;
   int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
   int startIdx = (settingsSel >= maxVis) ? (settingsSel - maxVis + 1) : 0;
@@ -587,11 +609,11 @@ void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
   r.drawRect(px, py, pw, ph, tc);
   r.drawRect(px + 1, py + 1, pw - 2, ph - 2, tc);
 
-  uiText(r, FONT_UI, px + 12, py + 8, "Quick Settings (Swipe Up to Close)", pw - 24, tc, EpdFontFamily::BOLD);
-  uiLine(r, px + 8, py + 32, px + pw - 8, py + 32, tc);
+  uiText(r, FONT_SMALL, px + 12, py + 8, "Quick Settings (Swipe Up to Close)", pw - 24, tc, EpdFontFamily::BOLD);
+  uiLine(r, px + 8, py + 30, px + pw - 8, py + 30, tc);
 
-  const int gridTop = py + 40;
-  const int gridH = ph - 48;
+  const int gridTop = py + 38;
+  const int gridH = ph - 46;
   const int tw = (pw - 16) / cols;
   const int th = gridH / rows;
 
@@ -599,8 +621,8 @@ void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
     gConfig.gyroAuto ? "Gyro: AUTO" : "Gyro: LOCK",
     "Rotate 90",
     gConfig.darkMode ? "Dark Mode" : "Light Mode",
-    tailscaleIsConnected() ? "Tailscale ON" : "Tailscale",
-    "Clean Screen",
+    tailscaleIsConnected() ? "Tailscale" : "Start TS",
+    "Clean E-Ink",
     "Sleep Now"
   };
   bool activeFlags[6] = {

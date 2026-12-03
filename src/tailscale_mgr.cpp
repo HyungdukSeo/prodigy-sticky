@@ -385,15 +385,16 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
 
       char l[80];
       snprintf(l, sizeof(l), "%s%s %s", isExit ? "[EXIT] " : "", p.online ? "*" : "-", p.hostname.c_str());
-      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, ry, lineH - 2), l, sw - 150, sel ? !tc : tc);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, ry, lineH - 2), p.ip.c_str(), sel ? !tc : tc);
+      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, ry, lineH - 2), l, sw - 154, sel ? !tc : tc);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, ry, lineH - 2), p.ip.c_str(), sel ? !tc : tc, EpdFontFamily::REGULAR, 130);
     }
   } else {
-    uiText(r, FONT_UI, 14, y + 12,
-           wifiMgrIsConnected()
-               ? "Tap 'Start' to join Tailscale.\nNo AuthKey? QR login URL will appear automatically!"
-               : "Connect to Wi-Fi first, then tap 'Start'.",
-           sw - 28, tc);
+    if (wifiMgrIsConnected()) {
+      uiText(r, FONT_UI, 14, y + 12, "Tap 'Start' to join Tailscale.", sw - 28, tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, 14, y + 38, "No AuthKey? QR login URL appears automatically.", sw - 28, tc);
+    } else {
+      uiText(r, FONT_UI, 14, y + 12, "Connect to Wi-Fi first, then tap 'Start'.", sw - 28, tc);
+    }
   }
 
   bool selIsExit = (!curExit.empty() && peerSel >= 0 && peerSel < (int)peersSnap.size() && peersSnap[peerSel].ip == curExit);

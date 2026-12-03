@@ -51,7 +51,7 @@ void TextInputModal::close() {
 }
 
 static int kbHeight(int sh) {
-  return (sh >= 600) ? 264 : 212;
+  return (sh >= 600) ? 284 : 228;
 }
 
 void TextInputModal::draw(GfxRenderer& r) {
@@ -69,16 +69,16 @@ void TextInputModal::draw(GfxRenderer& r) {
   uiLine(r, 0, modalTop, sw - 1, modalTop, tc);
   uiLine(r, 0, modalTop + 1, sw - 1, modalTop + 1, tc);
 
-  // Title + Clear / Cancel buttons
+  // Title + Clear / Cancel buttons (never overlap)
   char hdr[64];
   snprintf(hdr, sizeof(hdr), "%s%s", titleStr.c_str(), (korean && !symbols && !mask) ? " [KR]" : "");
-  uiText(r, FONT_UI, 12, modalTop + 8, hdr, sw - 160, tc, EpdFontFamily::BOLD);
+  uiText(r, FONT_UI, 12, modalTop + 8, hdr, sw - 166, tc, EpdFontFamily::BOLD);
   uiButton(r, sw - 146, modalTop + 4, 66, 28, "Clear", false);
   uiButton(r, sw - 74, modalTop + 4, 66, 28, "Cancel", false);
 
   // Text box (uses drawUtf8Mono so Korean glyphs render live!)
   const int boxY = modalTop + 38;
-  const int boxH = 38;
+  const int boxH = 42;
   r.drawRect(10, boxY, sw - 20, boxH, tc);
 
   std::string shown;
@@ -117,7 +117,7 @@ void TextInputModal::draw(GfxRenderer& r) {
 
   // Hint
   uiText(r, FONT_SMALL, 12, boxY + boxH + 4,
-         "Touch keys or BLE KB (Ctrl+Space=KR/EN, Enter=OK, Esc=Cancel)", sw - 24, tc);
+         "BLE KB: Ctrl+Space=KR/EN, Enter=OK, Esc=Cancel", sw - 24, tc);
 
   // Keyboard area
   const int kbTop = sh - kbh;
@@ -136,8 +136,9 @@ void TextInputModal::draw(GfxRenderer& r) {
       int x = leftPad + i * keyW;
       char s[2] = { keys[i], 0 };
       r.drawRect(x + 2, y + 2, keyW - 4, rowH - 4, tc);
-      int tw = r.getTextWidth(FONT_UI, s);
-      uiText(r, FONT_UI, x + (keyW - tw) / 2, uiCenterY(r, FONT_UI, y + 2, rowH - 4), s, keyW - 4, tc);
+      int tw = r.getTextWidth(FONT_BODY, s, EpdFontFamily::BOLD);
+      uiText(r, FONT_BODY, x + (keyW - tw) / 2, uiCenterY(r, FONT_BODY, y + 2, rowH - 4),
+             s, keyW - 4, tc, EpdFontFamily::BOLD);
     }
   };
 
@@ -145,11 +146,15 @@ void TextInputModal::draw(GfxRenderer& r) {
     int availW = sw - leftPad - rightPad;
     int keyW = availW / n;
     int y = kbTop + rowIdx * rowH;
+    // 2x scaled (32x32 px) Hangul Jamo for high readability on E-Ink!
+    int scale = (keyW >= 38 && rowH >= 42) ? 2 : 1;
+    int gw = (koreanFontLoaded() ? 16 : 8) * scale;
+    int gh = 16 * scale;
     for (int i = 0; i < n; i++) {
       int x = leftPad + i * keyW;
       r.drawRect(x + 2, y + 2, keyW - 4, rowH - 4, tc);
-      int gw = koreanFontLoaded() ? 16 : 8;
-      drawUtf8Mono(r, x + (keyW - gw) / 2, y + (rowH - 16) / 2, labels[i], keyW - 4, tc);
+      drawUtf8MonoScaled(r, x + (keyW - gw) / 2, y + (rowH - gh) / 2,
+                         labels[i], keyW - 4, tc, scale);
     }
   };
 

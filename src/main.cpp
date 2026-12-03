@@ -21,9 +21,9 @@
 #include "ble_kbd.h"
 #include "terminal_app.h"
 #include "tailscale_mgr.h"
-#include "browser_app.h"
 #include "pepe_chat.h"
 #include "notes_app.h"
+#include "bus_app.h"
 #include "sd_launcher.h"
 
 // Global state
@@ -72,7 +72,6 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::TERMINAL_LIST:    handleTerminalListKey(ev); break;
     case AppScreen::TERMINAL_EDIT:    handleTerminalEditKey(ev); break;
     case AppScreen::TERMINAL_SESSION: handleTerminalSessionKey(ev); break;
-    case AppScreen::BROWSER:          handleBrowserKey(ev); break;
     case AppScreen::TAILSCALE:        handleTailscaleKey(ev); break;
     case AppScreen::WIFI:             handleWifiKey(ev); break;
     case AppScreen::BLUETOOTH:        handleBluetoothKey(ev); break;
@@ -82,6 +81,8 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::PEPE_ROOMS:       handlePepeRoomsKey(ev); break;
     case AppScreen::NOTES_LIST:       handleNotesListKey(ev); break;
     case AppScreen::NOTES_EDIT:       handleNotesEditKey(ev); break;
+    case AppScreen::BUS_ARRIVAL:      handleBusArrivalKey(ev); break;
+    case AppScreen::BUS_STOPS:        handleBusStopsKey(ev); break;
   }
 }
 
@@ -99,7 +100,7 @@ static void cycleTopLevelApp(int delta) {
     AppScreen::TERMINAL_LIST,
     AppScreen::PEPE_CHAT,
     AppScreen::NOTES_LIST,
-    AppScreen::BROWSER,
+    AppScreen::BUS_ARRIVAL,
     AppScreen::TAILSCALE,
     AppScreen::WIFI,
     AppScreen::BLUETOOTH,
@@ -135,7 +136,6 @@ static void dispatchTap(int x, int y) {
     case AppScreen::TERMINAL_LIST:    handleTerminalListTap(gRenderer, x, y); break;
     case AppScreen::TERMINAL_EDIT:    handleTerminalEditTap(gRenderer, x, y); break;
     case AppScreen::TERMINAL_SESSION: handleTerminalSessionTap(gRenderer, x, y); break;
-    case AppScreen::BROWSER:          handleBrowserTap(gRenderer, x, y); break;
     case AppScreen::TAILSCALE:        handleTailscaleTap(gRenderer, x, y); break;
     case AppScreen::WIFI:             handleWifiTap(gRenderer, x, y); break;
     case AppScreen::BLUETOOTH:        handleBluetoothTap(gRenderer, x, y); break;
@@ -145,6 +145,8 @@ static void dispatchTap(int x, int y) {
     case AppScreen::PEPE_ROOMS:       handlePepeRoomsTap(gRenderer, x, y); break;
     case AppScreen::NOTES_LIST:       handleNotesListTap(gRenderer, x, y); break;
     case AppScreen::NOTES_EDIT:       handleNotesEditTap(gRenderer, x, y); break;
+    case AppScreen::BUS_ARRIVAL:      handleBusArrivalTap(gRenderer, x, y); break;
+    case AppScreen::BUS_STOPS:        handleBusStopsTap(gRenderer, x, y); break;
   }
 }
 
@@ -186,6 +188,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
       case AppScreen::NOTES_EDIT:
         if (isRight) notesSaveAndClose();
         return;
+      case AppScreen::BUS_STOPS:
+        if (isRight) { gScreen = AppScreen::BUS_ARRIVAL; gScreenDirty = true; }
+        return;
       case AppScreen::PEPE_ROOMS:
         if (isRight) { gScreen = AppScreen::PEPE_CHAT; gScreenDirty = true; }
         return;
@@ -212,16 +217,12 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
     case AppScreen::PEPE_ROOMS: handlePepeRoomsSwipe(swipeUp); break;
     case AppScreen::NOTES_LIST: handleNotesListSwipe(swipeUp); break;
     case AppScreen::NOTES_EDIT: handleNotesEditSwipe(swipeUp); break;
+    case AppScreen::BUS_ARRIVAL: handleBusArrivalSwipe(swipeUp); break;
+    case AppScreen::BUS_STOPS:   handleBusStopsSwipe(swipeUp); break;
     case AppScreen::TERMINAL_SESSION: {
       KeyEvent ev;
       ev.hidCode = swipeUp ? HID_KEY_PGDN : HID_KEY_PGUP;
       handleTerminalSessionKey(ev);
-      break;
-    }
-    case AppScreen::BROWSER: {
-      KeyEvent ev;
-      ev.hidCode = swipeUp ? HID_KEY_PGDN : HID_KEY_PGUP;
-      handleBrowserKey(ev);
       break;
     }
     default: {
@@ -239,6 +240,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::BLUETOOTH) bleKbdStartScan();
     if (gScreen == AppScreen::SD_APPS) sdLauncherRefreshList();
     if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
+    if (gScreen == AppScreen::BUS_ARRIVAL) busOnEnter();
     if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
   }
@@ -248,7 +250,6 @@ static void renderCurrentScreen() {
     case AppScreen::TERMINAL_LIST:    drawTerminalListScreen(gRenderer, gGpio); break;
     case AppScreen::TERMINAL_EDIT:    drawTerminalEditScreen(gRenderer, gGpio); break;
     case AppScreen::TERMINAL_SESSION: drawTerminalSessionScreen(gRenderer, gGpio); break;
-    case AppScreen::BROWSER:          drawBrowserScreen(gRenderer, gGpio); break;
     case AppScreen::TAILSCALE:        drawTailscaleScreen(gRenderer, gGpio); break;
     case AppScreen::WIFI:             drawWifiScreen(gRenderer, gGpio); break;
     case AppScreen::BLUETOOTH:        drawBluetoothScreen(gRenderer, gGpio); break;
@@ -258,6 +259,8 @@ static void renderCurrentScreen() {
     case AppScreen::PEPE_ROOMS:       drawPepeRoomsScreen(gRenderer, gGpio); break;
     case AppScreen::NOTES_LIST:       drawNotesListScreen(gRenderer, gGpio); break;
     case AppScreen::NOTES_EDIT:       drawNotesEditScreen(gRenderer, gGpio); break;
+    case AppScreen::BUS_ARRIVAL:      drawBusArrivalScreen(gRenderer, gGpio); break;
+    case AppScreen::BUS_STOPS:        drawBusStopsScreen(gRenderer, gGpio); break;
   }
 
   if (quickSettingsIsOpen()) {
@@ -448,6 +451,20 @@ static void pollSerialCommands() {
       } else if (serialCmdBuf == "FONT_STATUS") {
         Serial.printf("[CMD] KOREAN_FONT=%d SD=%d\n",
                       koreanFontLoaded() ? 1 : 0, storageIsSdReady() ? 1 : 0);
+      } else if (serialCmdBuf.startsWith("BUS_KEY ")) {
+        String k = serialCmdBuf.substring(8);
+        k.trim();
+        if (k.length() > 0) {
+          busSetApiKey(k.c_str());
+          Serial.println("[CMD] BUS_KEY saved");
+        }
+      } else if (serialCmdBuf == "BUS_OPEN") {
+        gScreen = AppScreen::BUS_ARRIVAL;
+        gScreenDirty = true;
+        busOnEnter();
+        Serial.println("[CMD] BUS_OPEN triggered");
+      } else if (serialCmdBuf == "BUS_INFO") {
+        busDumpDebug();
       } else if (serialCmdBuf.startsWith("SD_PUT ")) {
         // Binary upload over USB serial: "SD_PUT /prodigy/fonts/hangul_16.bin <size>"
         String rest = serialCmdBuf.substring(7);
@@ -539,9 +556,9 @@ void setup() {
   bleKbdBegin();
   terminalBegin();
   tailscaleBegin();
-  browserBegin();
   pepeChatBegin();
   notesBegin();
+  busBegin();
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();
@@ -569,8 +586,8 @@ void loop() {
   bleKbdLoop();
   tailscaleLoop();
   terminalLoop();
-  browserLoop();
   pepeChatLoop();
+  busLoop();
 
   if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 60000)) {
     lastClockTickMs = millis();

@@ -668,11 +668,11 @@ void drawTerminalListScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
 
     if (lineH >= 42) {
-      uiText(r, FONT_UI, 14, y + 4, title, sw - 28, sel ? !tc : tc, EpdFontFamily::BOLD);
-      uiText(r, FONT_SMALL, 18, y + 24, sub, sw - 32, sel ? !tc : tc);
+      uiText(r, FONT_UI, 14, y + 3, title, sw - 28, sel ? !tc : tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, 18, y + 25, sub, sw - 32, sel ? !tc : tc);
     } else {
-      uiText(r, FONT_SMALL, 14, uiCenterY(r, FONT_SMALL, y, lineH - 3), title, sw / 2, sel ? !tc : tc, EpdFontFamily::BOLD);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 3), sub, sel ? !tc : tc);
+      uiText(r, FONT_SMALL, 14, uiCenterY(r, FONT_SMALL, y, lineH - 3), title, sw / 2 - 18, sel ? !tc : tc, EpdFontFamily::BOLD);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 3), sub, sel ? !tc : tc, EpdFontFamily::REGULAR, sw / 2 - 18);
     }
   }
 
@@ -779,7 +779,7 @@ void drawTerminalEditScreen(GfxRenderer& r, HalGPIO& gpio) {
     else r.drawRect(6, y, sw - 12, lineH - 4, tc);
 
     int ty = uiCenterY(r, FONT_UI, y, lineH - 4);
-    uiText(r, FONT_UI, 14, ty, EDIT_LABELS[i], 130, sel ? !tc : tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_UI, 14, ty, EDIT_LABELS[i], 122, sel ? !tc : tc, EpdFontFamily::BOLD);
 
     char val[80] = "";
     switch (i) {
@@ -796,7 +796,7 @@ void drawTerminalEditScreen(GfxRenderer& r, HalGPIO& gpio) {
         break;
       }
     }
-    uiRightText(r, FONT_UI, sw - 14, ty, val[0] ? val : "<tap to set>", sel ? !tc : tc);
+    uiRightText(r, FONT_UI, sw - 14, ty, val[0] ? val : "<tap to set>", sel ? !tc : tc, EpdFontFamily::REGULAR, sw - 154);
   }
 
   uiDrawBottomBar(r, "Save", "Save+Conn", "Cancel", "Edit");

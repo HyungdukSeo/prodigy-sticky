@@ -479,7 +479,7 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
     snprintf(statusBuf, sizeof(statusBuf), "Found %d devices (%s)", (int)snap.size(),
              showAllBeacons ? "all BLE" : "HID/Named only");
   }
-  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, statusBuf, sw - 90, tc);
+  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, statusBuf, sw - 96, tc);
 
   const int listTop = STATUS_BAR_H + 34;
   const int lineH = 34;
@@ -491,7 +491,7 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
     int pageNum = (bleSel / maxVis) + 1;
     int totalPages = ((int)snap.size() + maxVis - 1) / maxVis;
     snprintf(pg, sizeof(pg), "Pg %d/%d", pageNum, totalPages);
-    uiRightText(r, FONT_SMALL, sw - 10, STATUS_BAR_H + 8, pg, tc);
+    uiRightText(r, FONT_SMALL, sw - 10, STATUS_BAR_H + 8, pg, tc, EpdFontFamily::REGULAR, 78);
   }
   uiLine(r, 6, listTop - 4, sw - 6, listTop - 4, tc);
 
@@ -511,11 +511,11 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
       if (sel || cur) uiFillRect(r, 6, y, sw - 12, lineH - 2, tc);
       char label[80];
       snprintf(label, sizeof(label), "%s%s", d.isHid ? "[HID] " : "", d.name.c_str());
-      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 94, (sel || cur) ? !tc : tc);
+      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2), label, sw - 96, (sel || cur) ? !tc : tc);
 
       char rssiBuf[16];
       snprintf(rssiBuf, sizeof(rssiBuf), "%ddBm", d.rssi);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf, (sel || cur) ? !tc : tc);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf, (sel || cur) ? !tc : tc, EpdFontFamily::REGULAR, 76);
     }
   }
 
