@@ -26,6 +26,7 @@
 #include "bus_app.h"
 #include "sd_launcher.h"
 #include "sudoku_app.h"
+#include "ota_update.h"
 
 // Global state
 ProdigyConfig gConfig;
@@ -85,6 +86,7 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalKey(ev); break;
     case AppScreen::BUS_STOPS:        handleBusStopsKey(ev); break;
     case AppScreen::SUDOKU:           handleSudokuKey(ev); break;
+    case AppScreen::OTA_UPDATE:       handleOtaUpdateKey(ev); break;
   }
 }
 
@@ -152,6 +154,7 @@ static void dispatchTap(int x, int y) {
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalTap(gRenderer, x, y); break;
     case AppScreen::BUS_STOPS:        handleBusStopsTap(gRenderer, x, y); break;
     case AppScreen::SUDOKU:           handleSudokuTap(gRenderer, x, y); break;
+    case AppScreen::OTA_UPDATE:       handleOtaUpdateTap(gRenderer, x, y); break;
   }
 }
 
@@ -211,6 +214,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
         return;
       case AppScreen::SUDOKU:
         return;  // Avoid accidental puzzle exit from finger drag on the 9x9 grid
+      case AppScreen::OTA_UPDATE:
+        if (isRight) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
+        return;
       default:
         cycleTopLevelApp(isRight ? -1 : +1);
         return;
@@ -250,6 +256,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
     if (gScreen == AppScreen::BUS_ARRIVAL) busOnEnter();
     if (gScreen == AppScreen::SUDOKU) sudokuOnEnter();
+    if (gScreen == AppScreen::OTA_UPDATE) otaUpdateRefreshList();
     if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
   }
@@ -271,6 +278,7 @@ static void renderCurrentScreen() {
     case AppScreen::BUS_ARRIVAL:      drawBusArrivalScreen(gRenderer, gGpio); break;
     case AppScreen::BUS_STOPS:        drawBusStopsScreen(gRenderer, gGpio); break;
     case AppScreen::SUDOKU:           drawSudokuScreen(gRenderer, gGpio); break;
+    case AppScreen::OTA_UPDATE:       drawOtaUpdateScreen(gRenderer, gGpio); break;
   }
 
   if (quickSettingsIsOpen()) {
@@ -293,6 +301,7 @@ static void enterDeepSleepClean() {
   Serial.println("[SYS] Shutting down subsystems for deep sleep...");
   terminalDisconnect();
   pepeChatDisconnect();
+  otaServerStop();
   tailscaleStop();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -447,6 +456,22 @@ static void pollSerialCommands() {
         sudokuOnEnter();
         gScreenDirty = true;
         Serial.println("[CMD] SUDOKU_OPEN triggered");
+      } else if (serialCmdBuf == "OTA_SRV ON") {
+        otaServerStart();
+        Serial.printf("[CMD] OTA_SRV=ON URL=http://%s\n", otaServerUrlShort().c_str());
+      } else if (serialCmdBuf == "OTA_SRV OFF") {
+        otaServerStop();
+        Serial.println("[CMD] OTA_SRV=OFF");
+      } else if (serialCmdBuf == "OTA_OPEN") {
+        gScreen = AppScreen::OTA_UPDATE;
+        otaUpdateRefreshList();
+        gScreenDirty = true;
+        Serial.println("[CMD] OTA_OPEN triggered");
+      } else if (serialCmdBuf == "OTA_STATUS") {
+        Serial.printf("[CMD] OTA_SRV=%d URL=%s FILES=%d\n",
+                      otaServerIsRunning() ? 1 : 0,
+                      otaServerUrlShort().c_str(),
+                      otaUpdateFileCount());
       } else if (serialCmdBuf == "TERM_INFO") {
         terminalDumpDebug();
       } else if (serialCmdBuf.startsWith("TERM_TEST")) {
@@ -584,6 +609,7 @@ void setup() {
   notesBegin();
   busBegin();
   sudokuBegin();
+  otaUpdateBegin();
 
   // Confirm OTA image healthy (cancels bootloader rollback when running from ota_0/ota_1)
   esp_ota_mark_app_valid_cancel_rollback();
@@ -613,6 +639,7 @@ void loop() {
   terminalLoop();
   pepeChatLoop();
   busLoop();
+  otaUpdateLoop();
 
   if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 60000)) {
     lastClockTickMs = millis();
@@ -626,7 +653,7 @@ void loop() {
     renderCurrentScreen();
   }
 
-  delay(10);
+  delay(otaServerIsReceiving() ? 1 : 10);
 }
 
 static void prodigyMainTask(void*) {

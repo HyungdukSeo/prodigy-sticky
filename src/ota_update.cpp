@@ -1,0 +1,1220 @@
+#include "ota_update.h"
+#include "ui_core.h"
+#include "storage_mgr.h"
+#include "tailscale_mgr.h"
+#include "wifi_mgr.h"
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <SDCardManager.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_app_format.h>
+#include <esp_app_desc.h>
+#include <esp_heap_caps.h>
+#include <cJSON.h>
+
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+#include <cstring>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+extern GfxRenderer gRenderer;
+extern HalGPIO gGpio;
+
+struct UpdateBinEntry {
+  std::string filename;
+  std::string fullPath;
+  std::string folderTag;  // "updates" or "apps"
+  uint32_t sizeBytes = 0;
+  uint32_t appOffset = 0;
+  uint32_t appSize = 0;
+  bool valid = false;
+  bool isMerged = false;
+  std::string appName;
+  std::string appVer;
+  std::string appDate;
+};
+
+static std::vector<UpdateBinEntry> updateFiles;
+static int updateSel = 0;
+static bool listScanned = false;
+static bool confirmFlash = false;
+static std::string otaStatus = "Turn Server ON, upload .bin from PC, then tap Update";
+
+// --- Non-blocking HTTP server state (runs on main task -> zero SPI bus contention!) ---
+enum class HttpClientState : uint8_t {
+  NONE = 0,
+  READ_HEADERS,
+  STREAM_UPLOAD
+};
+
+static int listenFd = -1;
+static int clientFd = -1;
+static HttpClientState clientState = HttpClientState::NONE;
+static unsigned long clientLastActivityMs = 0;
+
+static std::string reqHeaderBuf;
+static FsFile uploadFile;
+static bool uploadFileOpen = false;
+static std::string uploadTmpPath;
+static std::string uploadFinalPath;
+static std::string uploadFileName;
+static size_t uploadExpected = 0;
+static size_t uploadReceived = 0;
+static int uploadLastPctDrawn = -20;
+
+static constexpr size_t UPLOAD_BUF_CAP = 32768;
+static uint8_t* uploadBuf = nullptr;
+static size_t uploadBufCap = 0;
+static size_t uploadBufUsed = 0;
+
+// --- Embedded Web UI HTML (served at GET /) ---
+static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prodigy Sticky SD Upload</title>
+<style>
+  body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;max-width:680px;margin:24px auto;padding:0 16px}
+  h1{font-size:1.35rem;margin-bottom:6px}
+  .card{background:#1c1c1e;border:1px solid #333;border-radius:10px;padding:16px;margin:14px 0}
+  .meta{color:#aaa;font-size:0.9rem;line-height:1.5}
+  .drop{border:2px dashed #555;border-radius:10px;padding:24px;text-align:center;cursor:pointer;margin:12px 0}
+  .drop.over{border-color:#4da3ff;background:#1a2736}
+  button{background:#2d7ff9;color:#fff;border:0;border-radius:7px;padding:9px 16px;font-size:0.95rem;cursor:pointer}
+  button:disabled{opacity:0.45;cursor:not-allowed}
+  button.del{background:#a33;padding:5px 10px;font-size:0.8rem}
+  select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px 10px}
+  .bar{height:10px;background:#333;border-radius:5px;overflow:hidden;margin-top:10px}
+  .bar>div{height:100%;width:0%;background:#34c759;transition:width .15s}
+  table{width:100%;border-collapse:collapse;font-size:0.9rem}
+  td,th{text-align:left;padding:8px 6px;border-bottom:1px solid #2c2c2e}
+  .ok{color:#34c759}.bad{color:#ff5f56}.tag{background:#2c2c2e;padding:2px 6px;border-radius:4px;font-size:0.78rem}
+</style>
+</head>
+<body>
+<h1>Prodigy Sticky — Wireless SD Upload</h1>
+<div class="card meta" id="info">Loading device status...</div>
+
+<div class="card">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label>Destination:
+      <select id="dir">
+        <option value="updates">Firmware Update (/prodigy/updates/)</option>
+        <option value="apps">SD Apps Sideload (/apps/)</option>
+      </select>
+    </label>
+  </div>
+  <div class="drop" id="drop">
+    Click or drop <b>firmware.bin</b> (or merged <b>prodigy-sticky-*.bin</b>) here
+    <input type="file" id="file" accept=".bin,.BIN" style="display:none">
+  </div>
+  <div id="chosen" class="meta">No file selected</div>
+  <div style="margin-top:10px">
+    <button id="btn" disabled>Upload to microSD</button>
+    <span id="msg" class="meta" style="margin-left:10px"></span>
+  </div>
+  <div class="bar"><div id="prog"></div></div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <b>Files on microSD</b>
+    <button onclick="loadStatus()" style="background:#333;padding:5px 10px;font-size:0.82rem">Refresh</button>
+  </div>
+  <table><thead><tr><th>File</th><th>Info</th><th>Size</th><th></th></tr></thead>
+  <tbody id="list"><tr><td colspan="4" class="meta">Loading...</td></tr></tbody></table>
+  <p class="meta" style="margin-top:10px">After upload, open <b>Settings &rarr; Firmware Update</b> on Prodigy Sticky and tap <b>Update</b>.</p>
+</div>
+
+<script>
+let selectedFile = null;
+const drop = document.getElementById('drop');
+const fin = document.getElementById('file');
+const btn = document.getElementById('btn');
+const msg = document.getElementById('msg');
+const prog = document.getElementById('prog');
+
+function pickFile(f){
+  if(!f) return;
+  selectedFile = f;
+  document.getElementById('chosen').textContent = f.name + ' (' + (f.size/1024).toFixed(1) + ' KB)';
+  btn.disabled = false;
+  msg.textContent = '';
+  prog.style.width = '0%';
+}
+drop.onclick = () => fin.click();
+fin.onchange = () => pickFile(fin.files[0]);
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); pickFile(e.dataTransfer.files[0]); };
+
+btn.onclick = () => {
+  if(!selectedFile) return;
+  btn.disabled = true;
+  const dir = document.getElementById('dir').value;
+  const url = '/upload?name=' + encodeURIComponent(selectedFile.name) + '&dir=' + encodeURIComponent(dir);
+  const xhr = new XMLHttpRequest();
+  const t0 = Date.now();
+  xhr.open('POST', url, true);
+  xhr.upload.onprogress = e => {
+    if(e.lengthComputable){
+      const pct = Math.round(e.loaded * 100 / e.total);
+      prog.style.width = pct + '%';
+      const sec = Math.max(0.1, (Date.now() - t0)/1000);
+      const kbps = (e.loaded / 1024 / sec).toFixed(0);
+      msg.textContent = pct + '% (' + kbps + ' KB/s)';
+    }
+  };
+  xhr.onload = () => {
+    btn.disabled = false;
+    if(xhr.status === 200){
+      prog.style.width = '100%';
+      msg.textContent = 'Upload complete! Tap Update on Sticky.';
+      loadStatus();
+    } else {
+      msg.textContent = 'Error ' + xhr.status + ': ' + xhr.responseText;
+    }
+  };
+  xhr.onerror = () => { btn.disabled = false; msg.textContent = 'Connection error'; };
+  xhr.send(selectedFile);
+};
+
+async function delFile(path){
+  if(!confirm('Delete ' + path + '?')) return;
+  await fetch('/delete?path=' + encodeURIComponent(path), {method:'POST'});
+  loadStatus();
+}
+
+async function loadStatus(){
+  try{
+    const r = await fetch('/status');
+    const d = await r.json();
+    document.getElementById('info').innerHTML =
+      '<b>Version:</b> ' + d.version + ' &nbsp;|&nbsp; <b>Slot:</b> ' + d.slot +
+      ' &nbsp;|&nbsp; <b>SD:</b> ' + (d.sd_ready ? '<span class="ok">Ready</span>' : '<span class="bad">Missing</span>') +
+      '<br><b>Tailscale:</b> ' + (d.ts_ip || 'Disconnected') + ' &nbsp;|&nbsp; <b>Wi-Fi:</b> ' + (d.wifi_ip || 'Disconnected');
+    const tb = document.getElementById('list');
+    if(!d.files || d.files.length === 0){
+      tb.innerHTML = '<tr><td colspan="4" class="meta">No .bin files on microSD yet.</td></tr>';
+      return;
+    }
+    tb.innerHTML = d.files.map(f => {
+      const badge = f.valid ? (f.merged ? '<span class="tag ok">MERGED</span>' : '<span class="tag ok">APP</span>')
+                            : '<span class="tag bad">INVALID</span>';
+      const detail = f.valid ? (f.app_ver + ' (' + f.app_date + ')') : 'Not ESP32-S3 app';
+      return '<tr><td><b>' + f.name + '</b><br><span class="meta">' + f.path + '</span></td>' +
+             '<td>' + badge + ' ' + detail + '</td>' +
+             '<td>' + (f.size/1024).toFixed(1) + ' KB</td>' +
+             '<td><button class="del" onclick="delFile(\'' + f.path + '\')">Del</button></td></tr>';
+    }).join('');
+  }catch(e){
+    document.getElementById('info').textContent = 'Failed to load status: ' + e;
+  }
+}
+loadStatus();
+</script>
+</body>
+</html>)HTML";
+
+// ===========================================================================
+// Helpers: Inspect ESP32-S3 Firmware Binary (App-only OR Merged)
+// ===========================================================================
+
+static bool inspectBinFile(const std::string& fullPath, const std::string& fname,
+                           const std::string& folderTag, UpdateBinEntry& out) {
+  out = UpdateBinEntry{};
+  out.filename = fname;
+  out.fullPath = fullPath;
+  out.folderTag = folderTag;
+
+  FsFile f;
+  if (!SdMan.openFileForRead("OTA", fullPath.c_str(), f)) return false;
+  out.sizeBytes = (uint32_t)f.fileSize();
+
+  auto checkAtOffset = [&](uint32_t off, bool merged) -> bool {
+    if (out.sizeBytes < off + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)) {
+      return false;
+    }
+    if (!f.seekSet(off)) return false;
+    esp_image_header_t hdr = {};
+    esp_image_segment_header_t seg = {};
+    esp_app_desc_t desc = {};
+    if (f.read(&hdr, sizeof(hdr)) != (int)sizeof(hdr)) return false;
+    if (f.read(&seg, sizeof(seg)) != (int)sizeof(seg)) return false;
+    if (f.read(&desc, sizeof(desc)) != (int)sizeof(desc)) return false;
+
+    if (hdr.magic == ESP_IMAGE_HEADER_MAGIC &&
+        hdr.chip_id == ESP_CHIP_ID_ESP32S3 &&
+        desc.magic_word == ESP_APP_DESC_MAGIC_WORD) {
+      out.valid = true;
+      out.isMerged = merged;
+      out.appOffset = off;
+      out.appSize = out.sizeBytes - off;
+      char buf[40];
+      snprintf(buf, sizeof(buf), "%.31s", desc.project_name);
+      out.appName = buf;
+      snprintf(buf, sizeof(buf), "%.31s", desc.version);
+      out.appVer = buf;
+      snprintf(buf, sizeof(buf), "%.15s", desc.date);
+      out.appDate = buf;
+      return true;
+    }
+    return false;
+  };
+
+  // First check standard firmware.bin (app image at offset 0x0),
+  // then check merged factory image (bootloader at 0x0, app at 0x10000).
+  if (!checkAtOffset(0x0, false)) {
+    checkAtOffset(0x10000, true);
+  }
+  f.close();
+  return true;
+}
+
+static void scanDirForBins(const char* dirPath, const char* tag) {
+  if (!SdMan.exists(dirPath)) return;
+  FsFile dir;
+  if (!SdMan.openFileForRead("OTA", dirPath, dir)) return;
+  FsFile entry;
+  char nameBuf[96];
+  while (entry.openNext(&dir, O_RDONLY)) {
+    if (!entry.isDir()) {
+      entry.getName(nameBuf, sizeof(nameBuf));
+      std::string fname = nameBuf;
+      if (fname.size() > 4 && fname[0] != '.') {
+        std::string ext = fname.substr(fname.size() - 4);
+        if (ext == ".bin" || ext == ".BIN") {
+          std::string full = std::string(dirPath) + "/" + fname;
+          UpdateBinEntry item;
+          if (inspectBinFile(full, fname, tag, item)) {
+            updateFiles.push_back(item);
+          }
+        }
+      }
+    }
+    entry.close();
+  }
+  dir.close();
+}
+
+void otaUpdateRefreshList() {
+  updateFiles.clear();
+  listScanned = true;
+  confirmFlash = false;
+
+  if (!storageIsSdReady()) {
+    otaStatus = "No microSD card detected";
+    return;
+  }
+  if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
+  if (!SdMan.exists("/prodigy/updates")) SdMan.mkdir("/prodigy/updates");
+  if (!SdMan.exists("/apps")) SdMan.mkdir("/apps");
+
+  scanDirForBins("/prodigy/updates", "updates");
+  scanDirForBins("/apps", "apps");
+
+  if (updateSel >= (int)updateFiles.size()) updateSel = 0;
+
+  char msg[80];
+  snprintf(msg, sizeof(msg), "Found %d .bin file(s) on microSD", (int)updateFiles.size());
+  otaStatus = msg;
+}
+
+int otaUpdateFileCount() {
+  return (int)updateFiles.size();
+}
+
+// ===========================================================================
+// URL / Filename Helpers
+// ===========================================================================
+
+static std::string urlDecode(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); i++) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      char hex[3] = { in[i + 1], in[i + 2], 0 };
+      char* end = nullptr;
+      long v = strtol(hex, &end, 16);
+      if (end && *end == '\0') {
+        out.push_back((char)v);
+        i += 2;
+        continue;
+      }
+    } else if (in[i] == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+static std::string queryParam(const std::string& query, const char* key) {
+  std::string k = std::string(key) + "=";
+  size_t pos = 0;
+  while (pos < query.size()) {
+    size_t amp = query.find('&', pos);
+    std::string part = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+    if (part.rfind(k, 0) == 0) {
+      return urlDecode(part.substr(k.size()));
+    }
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  return "";
+}
+
+static std::string sanitizeBinFilename(const std::string& raw) {
+  // Strip any directory components
+  std::string base = raw;
+  size_t sl = base.find_last_of("/\\");
+  if (sl != std::string::npos) base = base.substr(sl + 1);
+
+  std::string clean;
+  for (char c : base) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+      clean.push_back(c);
+    }
+  }
+  while (!clean.empty() && clean[0] == '.') clean.erase(clean.begin());
+  if (clean.empty()) clean = "firmware.bin";
+  if (clean.size() > 44) clean = clean.substr(clean.size() - 44);
+  if (clean.size() < 4 ||
+      (clean.substr(clean.size() - 4) != ".bin" && clean.substr(clean.size() - 4) != ".BIN")) {
+    clean += ".bin";
+  }
+  return clean;
+}
+
+// ===========================================================================
+// Non-blocking HTTP Server Implementation
+// ===========================================================================
+
+static void sendAllBlocking(int fd, const char* data, size_t len) {
+  // Switch briefly to short blocking timeout so complete HTTP response flushes reliably
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+  struct timeval tv = { 3, 0 };
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  size_t sent = 0;
+  while (sent < len) {
+    int n = send(fd, data + sent, len - sent, 0);
+    if (n <= 0) break;
+    sent += (size_t)n;
+  }
+  if (flags >= 0) fcntl(fd, F_SETFL, flags);
+}
+
+static void sendHttpResponse(int fd, int code, const char* statusText,
+                             const char* contentType, const char* body, size_t bodyLen) {
+  char hdr[320];
+  int hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %u\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Connection: close\r\n\r\n",
+                      code, statusText, contentType, (unsigned)bodyLen);
+  sendAllBlocking(fd, hdr, (size_t)hlen);
+  if (body && bodyLen > 0) {
+    sendAllBlocking(fd, body, bodyLen);
+  }
+}
+
+static void closeClientClean(bool abortUpload) {
+  if (uploadFileOpen) {
+    // Wait briefly if E-Ink SPI is busy before touching SD
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    uploadFile.close();
+    uploadFileOpen = false;
+    if (abortUpload && !uploadTmpPath.empty()) {
+      SdMan.remove(uploadTmpPath.c_str());
+    }
+  }
+  if (clientFd >= 0) {
+    close(clientFd);
+    clientFd = -1;
+  }
+  clientState = HttpClientState::NONE;
+  reqHeaderBuf.clear();
+  uploadTmpPath.clear();
+  uploadFinalPath.clear();
+  uploadFileName.clear();
+  uploadExpected = 0;
+  uploadReceived = 0;
+  uploadBufUsed = 0;
+}
+
+static void flushUploadBufToSd() {
+  if (!uploadFileOpen || uploadBufUsed == 0 || !uploadBuf) return;
+  if (gRenderer.isRefreshing()) return;  // Shared SPI safety!
+  size_t w = uploadFile.write(uploadBuf, uploadBufUsed);
+  if (w != uploadBufUsed) {
+    Serial.printf("[OTA-SRV] SD write error (%u/%u)\n", (unsigned)w, (unsigned)uploadBufUsed);
+    const char* errMsg = "{\"ok\":false,\"error\":\"SD write failed\"}";
+    sendHttpResponse(clientFd, 500, "Internal Server Error", "application/json", errMsg, strlen(errMsg));
+    otaStatus = "Upload failed: SD write error";
+    closeClientClean(true);
+    gScreenDirty = true;
+    return;
+  }
+  uploadBufUsed = 0;
+}
+
+static std::string buildStatusJson() {
+  while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+  otaUpdateRefreshList();
+
+  cJSON* root = cJSON_CreateObject();
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  cJSON_AddStringToObject(root, "version", PRODIGY_VERSION);
+  cJSON_AddStringToObject(root, "slot", running ? running->label : "unknown");
+  cJSON_AddBoolToObject(root, "sd_ready", storageIsSdReady());
+  cJSON_AddStringToObject(root, "ts_ip", tailscaleIsConnected() ? tailscaleStatusShort() : "");
+  cJSON_AddStringToObject(root, "wifi_ip", wifiMgrIsConnected() ? WiFi.localIP().toString().c_str() : "");
+
+  cJSON* arr = cJSON_CreateArray();
+  for (const auto& f : updateFiles) {
+    cJSON* it = cJSON_CreateObject();
+    cJSON_AddStringToObject(it, "name", f.filename.c_str());
+    cJSON_AddStringToObject(it, "path", f.fullPath.c_str());
+    cJSON_AddStringToObject(it, "dir", f.folderTag.c_str());
+    cJSON_AddNumberToObject(it, "size", (double)f.sizeBytes);
+    cJSON_AddBoolToObject(it, "valid", f.valid);
+    cJSON_AddBoolToObject(it, "merged", f.isMerged);
+    cJSON_AddStringToObject(it, "app_name", f.appName.c_str());
+    cJSON_AddStringToObject(it, "app_ver", f.appVer.c_str());
+    cJSON_AddStringToObject(it, "app_date", f.appDate.c_str());
+    cJSON_AddItemToArray(arr, it);
+  }
+  cJSON_AddItemToObject(root, "files", arr);
+
+  char* printed = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  std::string res = printed ? printed : "{}";
+  if (printed) free(printed);
+  return res;
+}
+
+static void handleParsedHeaders(const std::string& headers, const char* extraBody, size_t extraLen) {
+  size_t lineEnd = headers.find("\r\n");
+  if (lineEnd == std::string::npos) {
+    const char* msg = "Bad Request";
+    sendHttpResponse(clientFd, 400, "Bad Request", "text/plain", msg, strlen(msg));
+    closeClientClean(true);
+    return;
+  }
+  std::string reqLine = headers.substr(0, lineEnd);
+  size_t sp1 = reqLine.find(' ');
+  size_t sp2 = (sp1 != std::string::npos) ? reqLine.find(' ', sp1 + 1) : std::string::npos;
+  if (sp1 == std::string::npos || sp2 == std::string::npos) {
+    const char* msg = "Bad Request";
+    sendHttpResponse(clientFd, 400, "Bad Request", "text/plain", msg, strlen(msg));
+    closeClientClean(true);
+    return;
+  }
+
+  std::string method = reqLine.substr(0, sp1);
+  std::string target = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+  std::string path = target;
+  std::string query;
+  size_t qpos = target.find('?');
+  if (qpos != std::string::npos) {
+    path = target.substr(0, qpos);
+    query = target.substr(qpos + 1);
+  }
+
+  // Parse Content-Length & Expect: 100-continue
+  size_t contentLen = 0;
+  bool expect100 = false;
+  size_t pos = lineEnd + 2;
+  while (pos < headers.size()) {
+    size_t next = headers.find("\r\n", pos);
+    if (next == std::string::npos || next == pos) break;
+    std::string h = headers.substr(pos, next - pos);
+    if (strncasecmp(h.c_str(), "Content-Length:", 15) == 0) {
+      contentLen = (size_t)strtoul(h.c_str() + 15, nullptr, 10);
+    } else if (strncasecmp(h.c_str(), "Expect:", 7) == 0 && strcasestr(h.c_str(), "100-continue")) {
+      expect100 = true;
+    }
+    pos = next + 2;
+  }
+
+  if (method == "OPTIONS") {
+    const char* resp =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type\r\n"
+        "Connection: close\r\n\r\n";
+    sendAllBlocking(clientFd, resp, strlen(resp));
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "GET" && (path == "/" || path == "/index.html")) {
+    sendHttpResponse(clientFd, 200, "OK", "text/html; charset=utf-8", OTA_WEB_HTML, strlen(OTA_WEB_HTML));
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "GET" && path == "/status") {
+    std::string js = buildStatusJson();
+    sendHttpResponse(clientFd, 200, "OK", "application/json", js.c_str(), js.size());
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "POST" && path == "/delete") {
+    std::string delPath = queryParam(query, "path");
+    bool allowed = (delPath.rfind("/prodigy/updates/", 0) == 0 || delPath.rfind("/apps/", 0) == 0) &&
+                   delPath.find("..") == std::string::npos;
+    if (!allowed || !storageIsSdReady()) {
+      const char* msg = "{\"ok\":false,\"error\":\"Invalid path\"}";
+      sendHttpResponse(clientFd, 400, "Bad Request", "application/json", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    bool removed = SdMan.remove(delPath.c_str());
+    otaUpdateRefreshList();
+    gScreenDirty = true;
+    char msg[64];
+    snprintf(msg, sizeof(msg), "{\"ok\":%s}", removed ? "true" : "false");
+    sendHttpResponse(clientFd, 200, "OK", "application/json", msg, strlen(msg));
+    closeClientClean(false);
+    return;
+  }
+
+  if (method == "POST" && path == "/upload") {
+    if (!storageIsSdReady()) {
+      const char* msg = "{\"ok\":false,\"error\":\"microSD not ready\"}";
+      sendHttpResponse(clientFd, 503, "Service Unavailable", "application/json", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+    if (contentLen < 1024 || contentLen > 8 * 1024 * 1024) {
+      const char* msg = "{\"ok\":false,\"error\":\"Invalid file size (1KB..8MB)\"}";
+      sendHttpResponse(clientFd, 400, "Bad Request", "application/json", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+
+    std::string dirArg = queryParam(query, "dir");
+    std::string nameArg = queryParam(query, "name");
+    std::string fname = sanitizeBinFilename(nameArg);
+    std::string dirPath = (dirArg == "apps") ? "/apps" : "/prodigy/updates";
+
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
+    if (!SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
+
+    uploadFileName = fname;
+    uploadFinalPath = dirPath + "/" + fname;
+    uploadTmpPath = uploadFinalPath + ".tmp";
+    SdMan.remove(uploadTmpPath.c_str());
+
+    if (!SdMan.openFileForWrite("OTA", uploadTmpPath.c_str(), uploadFile)) {
+      const char* msg = "{\"ok\":false,\"error\":\"Failed to open SD file\"}";
+      sendHttpResponse(clientFd, 500, "Internal Server Error", "application/json", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+    uploadFileOpen = true;
+    uploadExpected = contentLen;
+    uploadReceived = 0;
+    uploadBufUsed = 0;
+    uploadLastPctDrawn = -20;
+    clientState = HttpClientState::STREAM_UPLOAD;
+
+    if (expect100) {
+      const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+      sendAllBlocking(clientFd, cont, strlen(cont));
+    }
+
+    Serial.printf("[OTA-SRV] Receiving %s (%u bytes) -> %s\n",
+                  uploadFileName.c_str(), (unsigned)uploadExpected, uploadFinalPath.c_str());
+    char smsg[96];
+    snprintf(smsg, sizeof(smsg), "Receiving %s: 0%%", uploadFileName.c_str());
+    otaStatus = smsg;
+    if (gScreen == AppScreen::OTA_UPDATE) gScreenDirty = true;
+
+    // Consume any body bytes that arrived in the same packet as the headers
+    if (extraLen > 0) {
+      size_t take = extraLen;
+      if (take > uploadExpected) take = uploadExpected;
+      if (uploadBuf && take <= uploadBufCap) {
+        memcpy(uploadBuf, extraBody, take);
+        uploadBufUsed = take;
+        uploadReceived = take;
+        flushUploadBufToSd();
+      } else {
+        uploadFile.write((const uint8_t*)extraBody, take);
+        uploadReceived = take;
+      }
+    }
+    return;
+  }
+
+  const char* msg = "Not Found";
+  sendHttpResponse(clientFd, 404, "Not Found", "text/plain", msg, strlen(msg));
+  closeClientClean(false);
+}
+
+static void finishUploadIfComplete() {
+  if (clientState != HttpClientState::STREAM_UPLOAD) return;
+  if (uploadReceived < uploadExpected) return;
+  if (gRenderer.isRefreshing()) return;  // Wait for SPI to be idle
+
+  flushUploadBufToSd();
+  if (!uploadFileOpen) return;  // flush error already handled
+
+  uploadFile.sync();
+  uploadFile.close();
+  uploadFileOpen = false;
+
+  SdMan.remove(uploadFinalPath.c_str());
+  bool renamed = SdMan.rename(uploadTmpPath.c_str(), uploadFinalPath.c_str());
+
+  UpdateBinEntry check;
+  if (renamed) {
+    inspectBinFile(uploadFinalPath, uploadFileName,
+                   uploadFinalPath.rfind("/apps/", 0) == 0 ? "apps" : "updates", check);
+  }
+
+  char resp[256];
+  snprintf(resp, sizeof(resp),
+           "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%u,\"valid\":%s,\"merged\":%s,\"app_ver\":\"%s\"}",
+           renamed ? "true" : "false",
+           uploadFinalPath.c_str(),
+           (unsigned)uploadReceived,
+           check.valid ? "true" : "false",
+           check.isMerged ? "true" : "false",
+           check.appVer.c_str());
+  sendHttpResponse(clientFd, renamed ? 200 : 500, renamed ? "OK" : "Error",
+                   "application/json", resp, strlen(resp));
+
+  Serial.printf("[OTA-SRV] Upload complete: %s (%u bytes, valid=%d, merged=%d, ver=%s)\n",
+                uploadFinalPath.c_str(), (unsigned)uploadReceived,
+                check.valid ? 1 : 0, check.isMerged ? 1 : 0, check.appVer.c_str());
+
+  std::string doneName = uploadFileName;
+  size_t doneBytes = uploadReceived;
+  closeClientClean(false);
+
+  otaUpdateRefreshList();
+  // Auto-select the newly uploaded file
+  for (int i = 0; i < (int)updateFiles.size(); i++) {
+    if (updateFiles[i].filename == doneName) { updateSel = i; break; }
+  }
+  char smsg[96];
+  snprintf(smsg, sizeof(smsg), "Received %s (%.1f KB) %s",
+           doneName.c_str(), doneBytes / 1024.0f, check.valid ? "- Ready!" : "- INVALID!");
+  otaStatus = smsg;
+  gScreenDirty = true;
+}
+
+void otaUpdateBegin() {
+  // Server stays OFF by default until user enables it in Settings or Firmware Update screen
+}
+
+bool otaServerIsRunning() {
+  return listenFd >= 0;
+}
+
+bool otaServerIsReceiving() {
+  return clientState == HttpClientState::STREAM_UPLOAD;
+}
+
+std::string otaServerUrlShort() {
+  if (listenFd < 0) return "OFF";
+  if (tailscaleIsConnected()) {
+    return std::string(tailscaleStatusShort()) + ":" + std::to_string(OTA_HTTP_PORT);
+  }
+  if (wifiMgrIsConnected()) {
+    return std::string(WiFi.localIP().toString().c_str()) + ":" + std::to_string(OTA_HTTP_PORT);
+  }
+  return "ON (No Net)";
+}
+
+void otaServerStart() {
+  if (listenFd >= 0) return;
+
+  if (!uploadBuf) {
+    uploadBuf = (uint8_t*)heap_caps_malloc(UPLOAD_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (uploadBuf) {
+      uploadBufCap = UPLOAD_BUF_CAP;
+    } else {
+      uploadBuf = (uint8_t*)malloc(8192);
+      uploadBufCap = uploadBuf ? 8192 : 0;
+    }
+  }
+
+  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+  if (fd < 0) {
+    otaStatus = "Failed to create server socket";
+    gScreenDirty = true;
+    return;
+  }
+  int opt = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(OTA_HTTP_PORT);
+
+  if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(fd, 2) < 0) {
+    Serial.printf("[OTA-SRV] bind/listen failed errno=%d\n", errno);
+    close(fd);
+    otaStatus = "Failed to bind port 8080";
+    gScreenDirty = true;
+    return;
+  }
+
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+  listenFd = fd;
+  Serial.printf("[OTA-SRV] Started on port %u (TS=%s, WiFi=%s)\n",
+                OTA_HTTP_PORT,
+                tailscaleIsConnected() ? tailscaleStatusShort() : "-",
+                wifiMgrIsConnected() ? WiFi.localIP().toString().c_str() : "-");
+  otaStatus = "Server ON: http://" + otaServerUrlShort();
+  gScreenDirty = true;
+}
+
+void otaServerStop() {
+  closeClientClean(true);
+  if (listenFd >= 0) {
+    close(listenFd);
+    listenFd = -1;
+    Serial.println("[OTA-SRV] Stopped");
+  }
+  if (uploadBuf) {
+    free(uploadBuf);
+    uploadBuf = nullptr;
+    uploadBufCap = 0;
+  }
+  otaStatus = "Server OFF";
+  gScreenDirty = true;
+}
+
+void otaServerToggle() {
+  if (otaServerIsRunning()) otaServerStop();
+  else otaServerStart();
+}
+
+void otaUpdateLoop() {
+  if (listenFd < 0) return;
+
+  // Accept incoming client when idle
+  if (clientFd < 0) {
+    struct sockaddr_in cli = {};
+    socklen_t clen = sizeof(cli);
+    int cfd = accept(listenFd, (struct sockaddr*)&cli, &clen);
+    if (cfd >= 0) {
+      int flags = fcntl(cfd, F_GETFL, 0);
+      if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+      clientFd = cfd;
+      clientState = HttpClientState::READ_HEADERS;
+      clientLastActivityMs = millis();
+      reqHeaderBuf.clear();
+    }
+    return;
+  }
+
+  // Timeout stale client connections (20s idle)
+  if (millis() - clientLastActivityMs > 20000) {
+    Serial.println("[OTA-SRV] Client timed out");
+    if (clientState == HttpClientState::STREAM_UPLOAD) {
+      otaStatus = "Upload timed out (aborted)";
+      gScreenDirty = true;
+    }
+    closeClientClean(true);
+    return;
+  }
+
+  if (clientState == HttpClientState::READ_HEADERS) {
+    char tmp[1024];
+    int n = recv(clientFd, tmp, sizeof(tmp), 0);
+    if (n > 0) {
+      clientLastActivityMs = millis();
+      reqHeaderBuf.append(tmp, (size_t)n);
+      size_t hdrEnd = reqHeaderBuf.find("\r\n\r\n");
+      if (hdrEnd != std::string::npos) {
+        std::string hdrs = reqHeaderBuf.substr(0, hdrEnd + 2);
+        const char* bodyPtr = reqHeaderBuf.data() + hdrEnd + 4;
+        size_t bodyLen = reqHeaderBuf.size() - (hdrEnd + 4);
+        handleParsedHeaders(hdrs, bodyPtr, bodyLen);
+        finishUploadIfComplete();
+      } else if (reqHeaderBuf.size() > 4096) {
+        const char* msg = "Headers Too Large";
+        sendHttpResponse(clientFd, 431, "Headers Too Large", "text/plain", msg, strlen(msg));
+        closeClientClean(false);
+      }
+    } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+      closeClientClean(false);
+    }
+    return;
+  }
+
+  if (clientState == HttpClientState::STREAM_UPLOAD) {
+    // Drain multiple chunks per loop tick for fast upload over Tailscale/Wi-Fi
+    size_t cap = uploadBuf ? uploadBufCap : 0;
+    for (int iter = 0; iter < 8 && clientState == HttpClientState::STREAM_UPLOAD; iter++) {
+      if (uploadBufUsed >= cap) {
+        flushUploadBufToSd();
+        if (uploadBufUsed >= cap) break;  // E-Ink is refreshing, wait for next tick
+      }
+      size_t remain = uploadExpected - uploadReceived;
+      if (remain == 0) break;
+      size_t space = cap - uploadBufUsed;
+      size_t want = (remain < space) ? remain : space;
+      int n = recv(clientFd, uploadBuf + uploadBufUsed, want, 0);
+      if (n > 0) {
+        clientLastActivityMs = millis();
+        uploadBufUsed += (size_t)n;
+        uploadReceived += (size_t)n;
+        if (!gRenderer.isRefreshing() && (uploadBufUsed >= 16384 || uploadReceived >= uploadExpected)) {
+          flushUploadBufToSd();
+        }
+      } else if (n == 0) {
+        if (uploadReceived < uploadExpected) {
+          Serial.printf("[OTA-SRV] Upload truncated (%u/%u)\n",
+                        (unsigned)uploadReceived, (unsigned)uploadExpected);
+          otaStatus = "Upload disconnected early";
+          closeClientClean(true);
+          gScreenDirty = true;
+        }
+        break;
+      } else {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          Serial.printf("[OTA-SRV] recv error errno=%d\n", errno);
+          otaStatus = "Upload network error";
+          closeClientClean(true);
+          gScreenDirty = true;
+        }
+        break;
+      }
+    }
+
+    if (clientState == HttpClientState::STREAM_UPLOAD && uploadExpected > 0) {
+      int pct = (int)((uint64_t)uploadReceived * 100ULL / uploadExpected);
+      if (pct - uploadLastPctDrawn >= 20 && pct < 100) {
+        uploadLastPctDrawn = pct;
+        char smsg[96];
+        snprintf(smsg, sizeof(smsg), "Receiving %s: %d%% (%u/%u KB)",
+                 uploadFileName.c_str(), pct,
+                 (unsigned)(uploadReceived / 1024), (unsigned)(uploadExpected / 1024));
+        otaStatus = smsg;
+        if (gScreen == AppScreen::OTA_UPDATE) gScreenDirty = true;
+      }
+      finishUploadIfComplete();
+    }
+  }
+}
+
+// ===========================================================================
+// On-Device SD Firmware Flashing (A/B OTA Slot Safe)
+// ===========================================================================
+
+static void flashSelectedUpdate(GfxRenderer& r, HalGPIO& gpio) {
+  if (updateSel < 0 || updateSel >= (int)updateFiles.size()) return;
+  const UpdateBinEntry entry = updateFiles[updateSel];
+  if (!entry.valid) {
+    otaStatus = "Invalid ESP32-S3 firmware binary!";
+    gScreenDirty = true;
+    return;
+  }
+
+  // Stop HTTP upload server so no SD writes can interfere
+  if (otaServerIsRunning()) otaServerStop();
+
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* target = esp_ota_get_next_update_partition(running);
+  if (!target) {
+    otaStatus = "No inactive OTA partition available!";
+    gScreenDirty = true;
+    return;
+  }
+  if (entry.appSize > target->size) {
+    otaStatus = "Firmware exceeds 8MB OTA partition!";
+    gScreenDirty = true;
+    return;
+  }
+
+  while (r.isRefreshing()) { r.pollRefresh(); delay(2); }
+  FsFile f;
+  if (!SdMan.openFileForRead("OTA", entry.fullPath.c_str(), f)) {
+    otaStatus = "Failed to open firmware on microSD!";
+    gScreenDirty = true;
+    return;
+  }
+  if (entry.appOffset > 0 && !f.seekSet(entry.appOffset)) {
+    f.close();
+    otaStatus = "Failed to seek app payload offset!";
+    gScreenDirty = true;
+    return;
+  }
+
+  esp_ota_handle_t otaHandle = 0;
+  esp_err_t err = esp_ota_begin(target, entry.appSize, &otaHandle);
+  if (err != ESP_OK) {
+    f.close();
+    char emsg[64];
+    snprintf(emsg, sizeof(emsg), "esp_ota_begin failed (0x%x)", (unsigned)err);
+    otaStatus = emsg;
+    gScreenDirty = true;
+    return;
+  }
+
+  static constexpr size_t CHUNK = 16384;
+  uint8_t* buf = (uint8_t*)heap_caps_malloc(CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  size_t bufSz = CHUNK;
+  if (!buf) {
+    buf = (uint8_t*)malloc(4096);
+    bufSz = buf ? 4096 : 0;
+  }
+
+  uint32_t written = 0;
+  int lastPct = -20;
+  while (written < entry.appSize && bufSz > 0) {
+    size_t want = entry.appSize - written;
+    if (want > bufSz) want = bufSz;
+    int n = f.read(buf, want);
+    if (n <= 0) break;
+    err = esp_ota_write(otaHandle, buf, (size_t)n);
+    if (err != ESP_OK) break;
+    written += (uint32_t)n;
+
+    int pct = (int)((uint64_t)written * 100ULL / entry.appSize);
+    if (pct - lastPct >= 20 || pct == 100) {
+      lastPct = pct;
+      char pmsg[96];
+      snprintf(pmsg, sizeof(pmsg), "Flashing -> %s: %d%% (%u/%u KB)",
+               target->label, pct, (unsigned)(written / 1024), (unsigned)(entry.appSize / 1024));
+      otaStatus = pmsg;
+      while (r.isRefreshing()) { r.pollRefresh(); delay(2); }
+      drawOtaUpdateScreen(r, gpio);
+      r.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
+  }
+  f.close();
+  if (buf) free(buf);
+
+  if (err != ESP_OK || written != entry.appSize) {
+    esp_ota_abort(otaHandle);
+    otaStatus = "Firmware write error! (Previous OS intact)";
+    gScreenDirty = true;
+    return;
+  }
+
+  err = esp_ota_end(otaHandle);
+  if (err != ESP_OK) {
+    otaStatus = "OTA image validation failed!";
+    gScreenDirty = true;
+    return;
+  }
+
+  err = esp_ota_set_boot_partition(target);
+  if (err != ESP_OK) {
+    otaStatus = "Failed to switch boot partition!";
+    gScreenDirty = true;
+    return;
+  }
+
+  char doneMsg[96];
+  snprintf(doneMsg, sizeof(doneMsg), "Updated to %s! Rebooting into %s...",
+           entry.appVer.c_str(), target->label);
+  otaStatus = doneMsg;
+  while (r.isRefreshing()) { r.pollRefresh(); delay(2); }
+  drawOtaUpdateScreen(r, gpio);
+  r.displayBuffer(HalDisplay::FAST_REFRESH);
+  delay(600);
+  esp_restart();
+}
+
+// ===========================================================================
+// Firmware Update Screen UI
+// ===========================================================================
+
+void drawOtaUpdateScreen(GfxRenderer& r, HalGPIO& gpio) {
+  if (!listScanned) otaUpdateRefreshList();
+
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+
+  r.clearScreen();
+  if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
+  uiDrawStatusBar(r, gpio, "Firmware Update (SD)");
+
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* nextSlot = esp_ota_get_next_update_partition(running);
+
+  int y = STATUS_BAR_H + 6;
+  char line1[96];
+  snprintf(line1, sizeof(line1), "Running: v%s (%s -> %s)",
+           PRODIGY_VERSION,
+           running ? running->label : "?",
+           nextSlot ? nextSlot->label : "?");
+  uiText(r, FONT_SMALL, 10, y, line1, sw - 20, tc, EpdFontFamily::BOLD);
+  y += 20;
+
+  // Upload Server URL banner
+  if (otaServerIsRunning()) {
+    char url1[96];
+    if (tailscaleIsConnected()) {
+      snprintf(url1, sizeof(url1), "Tailscale: http://%s:%u", tailscaleStatusShort(), OTA_HTTP_PORT);
+    } else {
+      snprintf(url1, sizeof(url1), "Tailscale: Not connected");
+    }
+    uiText(r, FONT_SMALL, 10, y, url1, sw - 20, tc, EpdFontFamily::BOLD);
+    y += 19;
+
+    char url2[96];
+    if (wifiMgrIsConnected()) {
+      snprintf(url2, sizeof(url2), "Wi-Fi LAN: http://%s:%u", WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
+    } else {
+      snprintf(url2, sizeof(url2), "Wi-Fi LAN: Not connected");
+    }
+    uiText(r, FONT_SMALL, 10, y, url2, sw - 20, tc);
+    y += 19;
+  } else {
+    uiText(r, FONT_SMALL, 10, y, "Upload Server: OFF (Tap 'Srv ON' to upload from PC)", sw - 20, tc);
+    y += 22;
+  }
+
+  uiText(r, FONT_SMALL, 10, y, otaStatus.c_str(), sw - 20, tc);
+  y += 22;
+  uiLine(r, 6, y, sw - 6, y, tc);
+  y += 6;
+
+  const int listTop = y;
+  const int lineH = 52;
+  int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
+  if (maxVis < 1) maxVis = 1;
+
+  if (updateFiles.empty()) {
+    uiText(r, FONT_UI, 14, listTop + 12, "No .bin files on microSD", sw - 28, tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_SMALL, 14, listTop + 40, "1. Tap 'Srv ON' below", sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 62, "2. Open Tailscale URL on PC & upload firmware.bin", sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 84, "3. Select file here & tap 'Update'", sw - 28, tc);
+  } else {
+    int startIdx = (updateSel >= maxVis) ? (updateSel - maxVis + 1) : 0;
+    for (int i = 0; i < maxVis && (startIdx + i) < (int)updateFiles.size(); i++) {
+      int idx = startIdx + i;
+      int ry = listTop + i * lineH;
+      bool sel = (idx == updateSel);
+      const auto& f = updateFiles[idx];
+      if (sel) uiFillRect(r, 6, ry, sw - 12, lineH - 4, tc);
+      else r.drawRect(6, ry, sw - 12, lineH - 4, tc);
+
+      char topL[80];
+      snprintf(topL, sizeof(topL), "%s%s",
+               f.valid ? (f.isMerged ? "[M] " : "") : "[!] ",
+               f.filename.c_str());
+      uiText(r, FONT_UI, 14, ry + 5, topL, sw - 110, sel ? !tc : tc, EpdFontFamily::BOLD);
+
+      char sz[24];
+      snprintf(sz, sizeof(sz), "%.0f KB", f.sizeBytes / 1024.0f);
+      uiRightText(r, FONT_SMALL, sw - 14, ry + 8, sz, sel ? !tc : tc, EpdFontFamily::REGULAR, 86);
+
+      char sub[96];
+      if (f.valid) {
+        snprintf(sub, sizeof(sub), "/%s | v%s (%s) %s",
+                 f.folderTag.c_str(), f.appVer.c_str(), f.appDate.c_str(),
+                 f.isMerged ? "[Merged->App]" : "[App]");
+      } else {
+        snprintf(sub, sizeof(sub), "/%s | Invalid ESP32-S3 app binary", f.folderTag.c_str());
+      }
+      uiText(r, FONT_SMALL, 14, ry + 28, sub, sw - 28, sel ? !tc : tc);
+    }
+  }
+
+  const char* b0 = otaServerIsRunning() ? "Srv OFF" : "Srv ON";
+  const char* b3 = confirmFlash ? "Confirm!" : "Update";
+  uiDrawBottomBar(r, b0, "Rescan", "Back", b3);
+}
+
+void handleOtaUpdateTap(GfxRenderer& r, int x, int y) {
+  int bar = uiHitBottomBar(r, x, y);
+  if (bar >= 0) {
+    if (bar == 0) {
+      confirmFlash = false;
+      otaServerToggle();
+    } else if (bar == 1) {
+      confirmFlash = false;
+      otaUpdateRefreshList();
+      gScreenDirty = true;
+    } else if (bar == 2) {
+      confirmFlash = false;
+      gScreen = AppScreen::SETTINGS;
+      gScreenDirty = true;
+    } else if (bar == 3) {
+      if (updateFiles.empty()) return;
+      if (!confirmFlash) {
+        confirmFlash = true;
+        otaStatus = "Tap 'Confirm!' again to flash & reboot";
+        gScreenDirty = true;
+      } else {
+        confirmFlash = false;
+        flashSelectedUpdate(r, gGpio);
+      }
+    }
+    return;
+  }
+
+  int listTop = STATUS_BAR_H + 6 + 20 + (otaServerIsRunning() ? 38 : 22) + 22 + 6;
+  const int lineH = 52;
+  int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
+  if (maxVis < 1) maxVis = 1;
+  int startIdx = (updateSel >= maxVis) ? (updateSel - maxVis + 1) : 0;
+  if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
+    int idx = startIdx + (y - listTop) / lineH;
+    if (idx >= 0 && idx < (int)updateFiles.size()) {
+      updateSel = idx;
+      confirmFlash = false;
+      gScreenDirty = true;
+    }
+  }
+}
+
+void handleOtaUpdateKey(const KeyEvent& ev) {
+  if (!ev.pressed) return;
+  if (ev.hidCode == HID_KEY_ESCAPE) {
+    confirmFlash = false;
+    gScreen = AppScreen::SETTINGS;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_UP && !updateFiles.empty()) {
+    updateSel = (updateSel + (int)updateFiles.size() - 1) % (int)updateFiles.size();
+    confirmFlash = false;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_DOWN && !updateFiles.empty()) {
+    updateSel = (updateSel + 1) % (int)updateFiles.size();
+    confirmFlash = false;
+    gScreenDirty = true;
+  } else if ((ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') && !updateFiles.empty()) {
+    if (!confirmFlash) {
+      confirmFlash = true;
+      otaStatus = "Press Enter again to flash & reboot";
+      gScreenDirty = true;
+    } else {
+      confirmFlash = false;
+      flashSelectedUpdate(gRenderer, gGpio);
+    }
+  }
+}

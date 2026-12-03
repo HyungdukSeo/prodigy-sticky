@@ -30,14 +30,15 @@ void sdLauncherCheckRecoveryBoot() {
   pinMode(BTN_PIN_DOWN, INPUT_PULLUP);
   delay(10);
   if (digitalRead(BTN_PIN_UP) == LOW && digitalRead(BTN_PIN_DOWN) == LOW) {
-    const esp_partition_t* ota0 = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
     const esp_partition_t* running = esp_ota_get_running_partition();
-    if (ota0 && running && ota0 != running) {
-      Serial.println("[SD-OTA] Recovery combo UP+DOWN held -> switching back to ota_0!");
-      esp_ota_set_boot_partition(ota0);
-      delay(200);
-      esp_restart();
+    const esp_partition_t* fallback = esp_ota_get_next_update_partition(running);
+    if (fallback && running && fallback != running) {
+      Serial.printf("[SD-OTA] Recovery combo UP+DOWN held -> switching %s -> %s!\n",
+                    running->label, fallback->label);
+      if (esp_ota_set_boot_partition(fallback) == ESP_OK) {
+        delay(200);
+        esp_restart();
+      }
     }
   }
 }

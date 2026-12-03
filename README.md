@@ -25,7 +25,11 @@
    - **공식 Sticky 제스처**: 상단 상태바 아래로 스와이프 → **Quick Settings** 오버레이(자이로/회전/다크모드/Tailscale/화면정리/슬립), 하단 엣지 위로 스와이프·상단바 탭·`UP+DOWN` 동시 누름 → **홈 이동**, 좌/우 스와이프 → 앱 전환·뒤로가기, 상/하 스와이프 → 페이지 스크롤.
    - **Notes (메모장)**: microSD `/prodigy/notes/*.txt` 저장, 체크리스트(`[ ]`/`[x]` 터치 토글), OSK·BLE 키보드 한글 2벌식(`Ctrl+Space` 한/영 전환) 입력 지원.
    - GT911 정전식 풀 터치 + 물리 버튼 3개 + LSM6DS3TR-C 6축 IMU 4방향 자동 회전 + 다크 모드 + 상단 상태바(시각, Wi-Fi, Tailscale, BLE, 배터리).
-7. **16 GB microSD Sideload & 내장 게임 (`SD Apps`)**
+7. **무선 SD 업로드 & 온디바이스 펌웨어 업데이트 (Tailscale / Wi-Fi OTA)**
+   - **Settings → `SD Upload Server`**를 ON으로 켜면 포트 `8080` 웹/HTTP 서버가 열려 PC에서 Tailscale IP(`http://100.x.y.z:8080`) 또는 Wi-Fi IP로 접속해 `.bin` 파일(`firmware.bin` 및 통합 `prodigy-sticky-*.bin` 모두 자동 인식)을 microSD(`/prodigy/updates/` 또는 `/apps/`)로 바로 업로드 가능.
+   - **Settings → `Firmware Update (SD)`**에서 업로드된 펌웨어의 버전·빌드일을 확인하고 **Update** 버튼으로 반대쪽 OTA 슬롯(`app0 ↔ app1`)에 안전하게 플래싱 후 재부팅 (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 자동 롤백 + 부팅 시 `UP+DOWN` 양방향 슬롯 복구 지원).
+   - CLI 원라이너 업로드: `./scripts/flash.sh 100.x.y.z ota`
+8. **16 GB microSD Sideload & 내장 게임 (`SD Apps`)**
    - **내장 9×9 스도쿠 (1–9)**: `SD Apps` 최상단에서 바로 실행. 유일해 보장 랜덤 퍼즐 생성(`Easy`/`Medium`/`Hard`), 메모(Pencil) 모드, 힌트, 충돌 표시, 세로/가로 반응형 UI, 터치·BLE 키보드 지원 및 `/prodigy/sudoku.json` 자동 저장·이어하기.
    - 32 MB 내장 플래시를 `ota_0` (8 MB Prodigy OS) + `ota_1` (8 MB SD 사이드로드 슬롯) + `spiffs` (15.8 MB LittleFS 폴백)으로 분할.
    - microSD `/apps/*.bin`에 다른 ESP32-S3 펌웨어(예: `sticky-micronotes.bin`, `sticky-os.bin`)를 넣어두면 기기에서 선택해 `ota_1`으로 즉시 사이드로드 전환 실행.

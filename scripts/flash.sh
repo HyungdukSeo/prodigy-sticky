@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build, flash, and pack Prodigy Sticky firmware for Seeed reTerminal Sticky.
 # Usage:
-#   ./scripts/flash.sh [PORT] [full|app|build|merge]
+#   ./scripts/flash.sh [PORT_OR_IP] [full|app|build|merge|ota]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,8 +64,21 @@ case "${MODE}" in
       write_flash --flash_mode dio --flash_freq 40m --flash_size 32MB \
       0x0 "${MERGED}"
     ;;
+  ota)
+    pio run -e "${ENV}"
+    TARGET_IP="${PORT}"
+    if [ -z "${TARGET_IP}" ] || [[ "${TARGET_IP}" == /dev/* ]]; then
+      echo "Usage: $0 <TAILSCALE_OR_WIFI_IP> ota" >&2
+      exit 1
+    fi
+    echo "Uploading ${BUILD}/firmware.bin -> http://${TARGET_IP}:8080/upload?name=prodigy_update.bin&dir=updates"
+    curl --fail --progress-bar -X POST --data-binary "@${BUILD}/firmware.bin" \
+      "http://${TARGET_IP}:8080/upload?name=prodigy_update.bin&dir=updates"
+    echo ""
+    echo "Done! On Sticky: Settings -> Firmware Update (SD) -> Update"
+    ;;
   *)
-    echo "Usage: $0 [PORT] [full|app|build|merge]" >&2
+    echo "Usage: $0 [PORT_OR_IP] [full|app|build|merge|ota]" >&2
     exit 1
     ;;
 esac

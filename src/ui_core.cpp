@@ -8,6 +8,7 @@
 #include "bus_app.h"
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
+#include "ota_update.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -407,12 +408,14 @@ static const char* SETTINGS_LABELS[] = {
   "Bus Stop (ARS-ID)",
   "Bus API Key",
   "Tailscale Auto-Connect",
+  "SD Upload Server",
+  "Firmware Update (SD)",
   "Korean SD Font",
   "Format microSD (FAT32)",
   "AI Button (Phase 2)",
   "Full Screen Refresh",
 };
-static constexpr int SETTINGS_COUNT = 11;
+static constexpr int SETTINGS_COUNT = 13;
 
 void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
   const int sw = r.getScreenWidth();
@@ -458,10 +461,12 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
       case 4: strcpy(val, gConfig.busArsId[0] ? gConfig.busArsId : "Auto Nearest"); break;
       case 5: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
       case 6: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
-      case 7: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 8: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 9: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
-      case 10: strcpy(val, "Tap to clear"); break;
+      case 7: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
+      case 8: strcpy(val, "Open >"); break;
+      case 9: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 10: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 11: snprintf(val, sizeof(val), "%s (P2)", gConfig.aiProvider); break;
+      case 12: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
                 sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
@@ -519,9 +524,17 @@ static void toggleSetting(int idx) {
       break;
     case 7:
       sdFormatConfirm = false;
-      koreanFontBegin();
+      otaServerToggle();
       break;
     case 8:
+      sdFormatConfirm = false;
+      gScreen = AppScreen::OTA_UPDATE;
+      break;
+    case 9:
+      sdFormatConfirm = false;
+      koreanFontBegin();
+      break;
+    case 10:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -529,13 +542,13 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 9:
+    case 11:
       sdFormatConfirm = false;
       if (strcmp(gConfig.aiProvider, "claude") == 0) strcpy(gConfig.aiProvider, "gemini");
       else strcpy(gConfig.aiProvider, "claude");
       storageSaveConfig(gConfig);
       break;
-    case 10:
+    case 12:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;

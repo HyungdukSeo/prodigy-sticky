@@ -25,7 +25,8 @@ enum class AppScreen : uint8_t {
   NOTES_EDIT,
   BUS_ARRIVAL,
   BUS_STOPS,
-  SUDOKU
+  SUDOKU,
+  OTA_UPDATE
 };
 
 // --- Display Orientation (maps to GfxRenderer::Orientation) ---
