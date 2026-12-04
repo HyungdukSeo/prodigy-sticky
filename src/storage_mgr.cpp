@@ -231,8 +231,14 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
     cJSON_ArrayForEach(el, busArr) {
       if ((int)cfg.busStops.size() >= MAX_BUS_STOPS) break;
       SavedBusStop bs;
+      char typeStr[12] = "";
+      copyStr(typeStr, sizeof(typeStr), el, "type", "bus");
+      bs.type = (strcmp(typeStr, "subway") == 0) ? TransitType::SUBWAY : TransitType::BUS;
       copyStr(bs.arsId, sizeof(bs.arsId), el, "arsId");
       copyStr(bs.name, sizeof(bs.name), el, "name");
+      copyStr(bs.lineName, sizeof(bs.lineName), el, "lineName");
+      copyStr(bs.upDown, sizeof(bs.upDown), el, "upDown");
+      copyStr(bs.dirName, sizeof(bs.dirName), el, "dirName");
       if (bs.arsId[0]) cfg.busStops.push_back(bs);
     }
   }
@@ -280,8 +286,12 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   for (const auto& bs : cfg.busStops) {
     if (!bs.arsId[0]) continue;
     cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", bs.type == TransitType::SUBWAY ? "subway" : "bus");
     cJSON_AddStringToObject(o, "arsId", bs.arsId);
     cJSON_AddStringToObject(o, "name", bs.name);
+    if (bs.lineName[0]) cJSON_AddStringToObject(o, "lineName", bs.lineName);
+    if (bs.upDown[0]) cJSON_AddStringToObject(o, "upDown", bs.upDown);
+    if (bs.dirName[0]) cJSON_AddStringToObject(o, "dirName", bs.dirName);
     cJSON_AddItemToArray(busArr, o);
   }
   cJSON_AddItemToObject(root, "busStops", busArr);

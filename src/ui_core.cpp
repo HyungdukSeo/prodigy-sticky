@@ -266,7 +266,7 @@ static const HomeAppDef HOME_APPS[HOME_APP_COUNT] = {
   { "Terminal",  "SSH / Telnet",      AppScreen::TERMINAL_LIST },
   { "PePe Chat", "AI Chat",           AppScreen::PEPE_CHAT },
   { "Notes",     "Memo & Voice",      AppScreen::NOTES_LIST },
-  { "Bus",       "Saved Stops",       AppScreen::BUS_STOPS },
+  { "대중교통",  "Bus / Subway",      AppScreen::BUS_STOPS },
   { "SD Apps",   "Sudoku & Sideload", AppScreen::SD_APPS },
   { "Settings",  "Wi-Fi / TS / BT",   AppScreen::SETTINGS },
 };
@@ -333,18 +333,42 @@ void drawHomeScreen(GfxRenderer& r, HalGPIO& gpio) {
       snprintf(sub, sizeof(sub), "%s", HOME_APPS[i].subtitle);
     }
 
-    int th1 = r.getTextHeight(FONT_BODY);
+    const char* rawTitle = HOME_APPS[i].title;
+    bool useKorTitle = hasNonAscii(rawTitle) && koreanFontLoaded();
+    if (hasNonAscii(rawTitle) && !koreanFontLoaded()) rawTitle = "Transit";
+
+    int th1 = useKorTitle ? 32 : r.getTextHeight(FONT_BODY);
     int th2 = r.getTextHeight(FONT_SMALL);
     int gap = 8;
     int blockH = th1 + gap + th2;
     int titleY = y + (h - blockH) / 2;
     int subY = titleY + th1 + gap;
 
-    std::string tClip = r.truncatedText(FONT_BODY, HOME_APPS[i].title, w - 12, EpdFontFamily::BOLD);
-    int tw = r.getTextWidth(FONT_BODY, tClip.c_str(), EpdFontFamily::BOLD);
-    int tx = x + (w - tw) / 2;
-    if (tx < x + 6) tx = x + 6;
-    r.drawText(FONT_BODY, tx, titleY, tClip.c_str(), sel ? !tc : tc, EpdFontFamily::BOLD);
+    if (useKorTitle) {
+      int kPx = 0;
+      const char* kp = rawTitle;
+      while (*kp) {
+        uint32_t cp = nextUtf8Codepoint(kp);
+        kPx += (cp >= 0x3131 && cp <= 0xD7A3) ? 32 : 16;
+      }
+      int scale = (kPx <= w - 12) ? 2 : 1;
+      if (scale == 1) {
+        kPx /= 2;
+        th1 = 16;
+        blockH = th1 + gap + th2;
+        titleY = y + (h - blockH) / 2;
+        subY = titleY + th1 + gap;
+      }
+      int tx = x + (w - kPx) / 2;
+      if (tx < x + 6) tx = x + 6;
+      drawUtf8MonoScaled(r, tx, titleY, rawTitle, w - 12, sel ? !tc : tc, scale);
+    } else {
+      std::string tClip = r.truncatedText(FONT_BODY, rawTitle, w - 12, EpdFontFamily::BOLD);
+      int tw = r.getTextWidth(FONT_BODY, tClip.c_str(), EpdFontFamily::BOLD);
+      int tx = x + (w - tw) / 2;
+      if (tx < x + 6) tx = x + 6;
+      r.drawText(FONT_BODY, tx, titleY, tClip.c_str(), sel ? !tc : tc, EpdFontFamily::BOLD);
+    }
 
     std::string sClip = r.truncatedText(FONT_SMALL, sub, w - 10);
     int stw = r.getTextWidth(FONT_SMALL, sClip.c_str());
@@ -417,8 +441,8 @@ static const char* SETTINGS_LABELS[] = {
   "Orientation",
   "Dark Mode",
   "PePe AI Chat URL",
-  "Bus Stops (Saved)",
-  "Bus API Key",
+  "Transit (Bus/Subway)",
+  "Transit API Key",
   "Tailscale Auto-Connect",
   "SD Upload Server",
   "Firmware Update (SD)",
@@ -551,7 +575,7 @@ static void toggleSetting(int idx) {
       gScreen = AppScreen::BUS_STOPS;
       break;
     case 8:
-      gTextInput.open("Seoul Bus OpenAPI Key", gConfig.busApiKey, false, [](const std::string& v) {
+      gTextInput.open("Transit API Key (data.go.kr)", gConfig.busApiKey, false, [](const std::string& v) {
         strncpy(gConfig.busApiKey, v.c_str(), sizeof(gConfig.busApiKey) - 1);
         gConfig.busApiKey[sizeof(gConfig.busApiKey) - 1] = '\0';
         storageSaveConfig(gConfig);

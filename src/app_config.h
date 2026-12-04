@@ -50,9 +50,18 @@ static constexpr int MAX_WIFI_PROFILES = 8;
 static constexpr int MAX_BOOKMARKS = 12;
 static constexpr int MAX_BUS_STOPS = 10;
 
+enum class TransitType : uint8_t {
+  BUS = 0,
+  SUBWAY = 1
+};
+
 struct SavedBusStop {
-  char arsId[16] = "";
-  char name[48] = "";
+  TransitType type = TransitType::BUS;
+  char arsId[24] = "";       // Bus: 5-digit ARS-ID | Subway: TAGO subwayStationId
+  char name[48] = "";        // Stop/station display name
+  char lineName[32] = "";    // Subway: route/line name (e.g. "서울 2호선")
+  char upDown[4] = "";       // Subway: "U" (상행/내선) or "D" (하행/외선)
+  char dirName[40] = "";     // Subway: direction label (e.g. "성수 방면")
 };
 
 struct TerminalProfile {
