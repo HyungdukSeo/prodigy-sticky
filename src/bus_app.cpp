@@ -4,6 +4,7 @@
 #include "korean_font.h"
 #include "rtc_clock.h"
 #include "storage_mgr.h"
+#include "wifi_mgr.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -20,12 +21,6 @@
 #include <string>
 #include <vector>
 
-struct BusStopInfo {
-  std::string arsId;
-  std::string name;
-  int distM = -1;
-};
-
 struct BusArrivalRow {
   std::string route;
   std::string direction;
@@ -36,15 +31,8 @@ struct BusArrivalRow {
   bool arrivingSoon = false;
 };
 
-enum class BusReqType : uint8_t {
-  FIND_NEAREST = 0,
-  FETCH_ARRIVALS,
-  SEARCH_NAME
-};
-
 struct BusReq {
-  BusReqType type = BusReqType::FIND_NEAREST;
-  char arg[96] = "";
+  char arsId[16] = "";
 };
 
 static SemaphoreHandle_t busMutex = nullptr;
@@ -52,20 +40,23 @@ static QueueHandle_t busReqQueue = nullptr;
 static TaskHandle_t busTaskHandle = nullptr;
 
 // Guarded by busMutex
-static std::vector<BusStopInfo> nearbyStops;
 static std::vector<BusArrivalRow> arrivals;
 static std::string activeArsId;
 static std::string activeStopName;
-static int activeDistM = -1;
-static std::string lastGeoCity;
 static std::string lastUpdateTime;
-static std::string busStatus = "Tap Refresh";
+static std::string busStatus = "Ready";
 static volatile bool busBusy = false;
+
+// Auto-filled official stop name (stNm) saved back to config.json on main loop (SPI-safe!)
+static bool pendingAutoNameSave = false;
+static std::string pendingAutoNameArs;
+static std::string pendingAutoNameVal;
 
 static int arrivalScroll = 0;
 static int stopSel = 0;
+static bool deleteMode = false;
 static unsigned long lastAutoRefreshMs = 0;
-static bool initialLoadTriggered = false;
+static char busShortBuf[24] = "";
 
 static std::string urlEncodeUtf8(const std::string& s) {
   static const char* DIGITS = "0123456789ABCDEF";
@@ -168,7 +159,11 @@ static std::string jStr(const cJSON* obj, const char* key) {
 
 static bool fetchArrivalsForStopWorker(const std::string& arsId) {
   if (arsId.empty()) {
-    setBusStatus("No stop selected");
+    setBusStatus("Select a registered stop");
+    return false;
+  }
+  if (!wifiMgrIsConnected()) {
+    setBusStatus("Wi-Fi not connected");
     return false;
   }
   setBusStatus("Fetching arrivals...");
@@ -183,7 +178,6 @@ static bool fetchArrivalsForStopWorker(const std::string& arsId) {
 
   std::string body;
   if (!httpGetJson(url, body)) {
-    // Fallback to m.bus.go.kr if ws.bus.go.kr failed
     if (gConfig.busApiKey[0]) {
       url = "http://m.bus.go.kr/mBus/bus/getStationByUid.bms?arsId=" + urlEncodeUtf8(arsId);
       if (!httpGetJson(url, body)) {
@@ -248,189 +242,24 @@ static bool fetchArrivalsForStopWorker(const std::string& arsId) {
   xSemaphoreTake(busMutex, portMAX_DELAY);
   arrivals = std::move(parsed);
   activeArsId = arsId;
-  if (!stopNmFound.empty()) activeStopName = stopNmFound;
+  if (!stopNmFound.empty()) {
+    if (activeStopName.empty() || activeStopName == arsId) {
+      activeStopName = stopNmFound;
+    }
+    pendingAutoNameArs = arsId;
+    pendingAutoNameVal = stopNmFound;
+    pendingAutoNameSave = true;
+  }
   lastUpdateTime = hhmm;
   busStatus = arrivals.empty() ? "No active buses" : "Live OK";
   arrivalScroll = 0;
+  std::string logName = activeStopName;
+  size_t logCnt = arrivals.size();
   xSemaphoreGive(busMutex);
 
   Serial.printf("[BUS] Loaded %u routes for %s (%s)\n",
-                (unsigned)arrivals.size(), activeStopName.c_str(), arsId.c_str());
+                (unsigned)logCnt, logName.c_str(), arsId.c_str());
   return true;
-}
-
-static bool findNearestStopsWorker(bool autoPickClosest) {
-  if (WiFi.status() != WL_CONNECTED) {
-    setBusStatus("No Wi-Fi");
-    return false;
-  }
-
-  double lat = gConfig.busLat;
-  double lon = gConfig.busLon;
-
-  // Auto-detect approximate location via IP geolocation when lat/lon not explicitly set
-  if (lat == 0.0 || lon == 0.0) {
-    setBusStatus("Locating nearest stop...");
-    std::string geoBody;
-    if (httpGetJson("http://ip-api.com/json/?fields=status,city,lat,lon", geoBody)) {
-      cJSON* g = cJSON_Parse(geoBody.c_str());
-      if (g) {
-        const cJSON* jlat = cJSON_GetObjectItemCaseSensitive(g, "lat");
-        const cJSON* jlon = cJSON_GetObjectItemCaseSensitive(g, "lon");
-        const cJSON* jcity = cJSON_GetObjectItemCaseSensitive(g, "city");
-        if (cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
-          lat = jlat->valuedouble;
-          lon = jlon->valuedouble;
-        }
-        if (cJSON_IsString(jcity) && jcity->valuestring) {
-          xSemaphoreTake(busMutex, portMAX_DELAY);
-          lastGeoCity = jcity->valuestring;
-          xSemaphoreGive(busMutex);
-        }
-        cJSON_Delete(g);
-      }
-    }
-    // Default fallback to Seoul City Hall if IP geolocation failed
-    if (lat == 0.0 || lon == 0.0) {
-      lat = 37.5665;
-      lon = 126.9780;
-    }
-  }
-
-  setBusStatus("Finding nearby stops...");
-  char urlBuf[320];
-  if (gConfig.busApiKey[0]) {
-    snprintf(urlBuf, sizeof(urlBuf),
-             "http://ws.bus.go.kr/api/rest/stationinfo/getStationByPos?serviceKey=%s&tmX=%.6f&tmY=%.6f&radius=800&resultType=json",
-             gConfig.busApiKey, lon, lat);
-  } else {
-    snprintf(urlBuf, sizeof(urlBuf),
-             "http://m.bus.go.kr/mBus/bus/getStationByPos.bms?tmX=%.6f&tmY=%.6f&radius=800",
-             lon, lat);
-  }
-
-  std::string body;
-  if (!httpGetJson(urlBuf, body)) {
-    if (gConfig.busApiKey[0]) {
-      snprintf(urlBuf, sizeof(urlBuf),
-               "http://m.bus.go.kr/mBus/bus/getStationByPos.bms?tmX=%.6f&tmY=%.6f&radius=800",
-               lon, lat);
-      if (!httpGetJson(urlBuf, body)) {
-        setBusStatus("Nearby stop lookup failed");
-        return false;
-      }
-    } else {
-      setBusStatus("Nearby stop lookup failed");
-      return false;
-    }
-  }
-
-  cJSON* root = cJSON_Parse(body.c_str());
-  if (!root) {
-    setBusStatus("Stop JSON error");
-    return false;
-  }
-
-  const cJSON* items = extractBusItemArray(root);
-  std::vector<BusStopInfo> found;
-  if (cJSON_IsArray(items)) {
-    const cJSON* el = nullptr;
-    cJSON_ArrayForEach(el, items) {
-      if (!cJSON_IsObject(el)) continue;
-      BusStopInfo st;
-      st.arsId = jStr(el, "arsId");
-      st.name = jStr(el, "stationNm");
-      if (st.name.empty()) st.name = jStr(el, "stNm");
-      std::string d = jStr(el, "dist");
-      st.distM = d.empty() ? 9999 : atoi(d.c_str());
-      // Skip virtual stops with arsId "0" or empty
-      if (!st.arsId.empty() && st.arsId != "0" && !st.name.empty()) {
-        found.push_back(std::move(st));
-      }
-      if (found.size() >= 25) break;
-    }
-  }
-  cJSON_Delete(root);
-
-  std::sort(found.begin(), found.end(), [](const BusStopInfo& a, const BusStopInfo& b) {
-    return a.distM < b.distM;
-  });
-
-  std::string pickId;
-  std::string pickName;
-  int pickDist = -1;
-  if (!found.empty()) {
-    pickId = found[0].arsId;
-    pickName = found[0].name;
-    pickDist = found[0].distM;
-  }
-
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  nearbyStops = std::move(found);
-  stopSel = 0;
-  if (autoPickClosest && !pickId.empty()) {
-    activeArsId = pickId;
-    activeStopName = pickName;
-    activeDistM = pickDist;
-  }
-  xSemaphoreGive(busMutex);
-
-  Serial.printf("[BUS] Nearby stops=%u (lat=%.4f lon=%.4f, closest=%s [%s] %dm)\n",
-                (unsigned)nearbyStops.size(), lat, lon, pickName.c_str(), pickId.c_str(), pickDist);
-
-  if (autoPickClosest && !pickId.empty()) {
-    return fetchArrivalsForStopWorker(pickId);
-  }
-  if (nearbyStops.empty()) {
-    setBusStatus("No Seoul stops within 800m");
-  }
-  return !nearbyStops.empty();
-}
-
-static bool searchStopsByNameWorker(const std::string& query) {
-  if (query.empty()) return false;
-  if (!gConfig.busApiKey[0]) {
-    setBusStatus("Set Bus API Key for name search");
-    return false;
-  }
-  setBusStatus("Searching stops...");
-  std::string url = "http://ws.bus.go.kr/api/rest/stationinfo/getStationByName?serviceKey=" +
-                    std::string(gConfig.busApiKey) + "&stSrch=" + urlEncodeUtf8(query) + "&resultType=json";
-  std::string body;
-  if (!httpGetJson(url, body)) {
-    setBusStatus("Search failed");
-    return false;
-  }
-  cJSON* root = cJSON_Parse(body.c_str());
-  if (!root) {
-    setBusStatus("Search parse error");
-    return false;
-  }
-  const cJSON* items = extractBusItemArray(root);
-  std::vector<BusStopInfo> found;
-  if (cJSON_IsArray(items)) {
-    const cJSON* el = nullptr;
-    cJSON_ArrayForEach(el, items) {
-      if (!cJSON_IsObject(el)) continue;
-      BusStopInfo st;
-      st.arsId = jStr(el, "arsId");
-      st.name = jStr(el, "stNm");
-      if (st.name.empty()) st.name = jStr(el, "stationNm");
-      st.distM = -1;
-      if (!st.arsId.empty() && st.arsId != "0" && !st.name.empty()) {
-        found.push_back(std::move(st));
-      }
-      if (found.size() >= 30) break;
-    }
-  }
-  cJSON_Delete(root);
-
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  nearbyStops = std::move(found);
-  stopSel = 0;
-  busStatus = nearbyStops.empty() ? "No stops found" : "Pick a stop";
-  xSemaphoreGive(busMutex);
-  return !nearbyStops.empty();
 }
 
 static void busNetTask(void*) {
@@ -438,19 +267,14 @@ static void busNetTask(void*) {
   for (;;) {
     if (xQueueReceive(busReqQueue, &req, portMAX_DELAY) == pdTRUE) {
       busBusy = true;
-      if (req.type == BusReqType::FIND_NEAREST) {
-        findNearestStopsWorker(true);
-      } else if (req.type == BusReqType::FETCH_ARRIVALS) {
-        std::string id = req.arg;
-        if (id.empty()) {
-          xSemaphoreTake(busMutex, portMAX_DELAY);
-          id = activeArsId;
-          xSemaphoreGive(busMutex);
-        }
-        if (id.empty()) findNearestStopsWorker(true);
-        else fetchArrivalsForStopWorker(id);
-      } else if (req.type == BusReqType::SEARCH_NAME) {
-        searchStopsByNameWorker(req.arg);
+      std::string id = req.arsId;
+      if (id.empty()) {
+        xSemaphoreTake(busMutex, portMAX_DELAY);
+        id = activeArsId;
+        xSemaphoreGive(busMutex);
+      }
+      if (!id.empty()) {
+        fetchArrivalsForStopWorker(id);
       }
       busBusy = false;
       lastAutoRefreshMs = millis();
@@ -461,12 +285,127 @@ static void busNetTask(void*) {
   }
 }
 
-static void enqueueBusReq(BusReqType type, const char* arg = "") {
+static void enqueueBusFetch(const char* arsId = "") {
   if (!busReqQueue) return;
   BusReq r;
-  r.type = type;
-  if (arg && arg[0]) strncpy(r.arg, arg, sizeof(r.arg) - 1);
+  if (arsId && arsId[0]) {
+    strncpy(r.arsId, arsId, sizeof(r.arsId) - 1);
+    r.arsId[sizeof(r.arsId) - 1] = '\0';
+  }
   xQueueSend(busReqQueue, &r, 0);
+}
+
+// ===========================================================================
+// Registered Bus Stops Helpers (Max 10)
+// ===========================================================================
+
+static std::string cleanArsId(const std::string& raw) {
+  std::string out;
+  for (char c : raw) {
+    if (c >= '0' && c <= '9') out.push_back(c);
+  }
+  if (out.size() > 12) out.resize(12);
+  return out;
+}
+
+static int findSavedStopByArs(const std::string& arsId) {
+  for (int i = 0; i < (int)gConfig.busStops.size(); i++) {
+    if (arsId == gConfig.busStops[i].arsId) return i;
+  }
+  return -1;
+}
+
+static void openRegisteredStop(int idx) {
+  if (idx < 0 || idx >= (int)gConfig.busStops.size()) return;
+  const SavedBusStop& st = gConfig.busStops[idx];
+  if (!st.arsId[0]) return;
+
+  stopSel = idx;
+  deleteMode = false;
+
+  strncpy(gConfig.busArsId, st.arsId, sizeof(gConfig.busArsId) - 1);
+  gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
+  strncpy(gConfig.busStopName, st.name, sizeof(gConfig.busStopName) - 1);
+  gConfig.busStopName[sizeof(gConfig.busStopName) - 1] = '\0';
+
+  xSemaphoreTake(busMutex, portMAX_DELAY);
+  activeArsId = st.arsId;
+  activeStopName = st.name[0] ? st.name : st.arsId;
+  arrivals.clear();
+  arrivalScroll = 0;
+  busStatus = "Fetching arrivals...";
+  xSemaphoreGive(busMutex);
+
+  lastAutoRefreshMs = millis();
+  enqueueBusFetch(st.arsId);
+  gScreen = AppScreen::BUS_ARRIVAL;
+  gScreenDirty = true;
+}
+
+static void openAddStopFlow() {
+  if ((int)gConfig.busStops.size() >= MAX_BUS_STOPS) return;
+  deleteMode = false;
+  gTextInput.open("Add Bus Stop: ARS-ID (5 digits)", "", false, [](const std::string& rawId) {
+    std::string id = cleanArsId(rawId);
+    if (id.size() < 4) return;
+
+    int existing = findSavedStopByArs(id);
+    if (existing >= 0) {
+      openRegisteredStop(existing);
+      return;
+    }
+    if ((int)gConfig.busStops.size() >= MAX_BUS_STOPS) return;
+
+    gTextInput.open(("Label for #" + id + " (blank=Auto)").c_str(), "", false, [id](const std::string& label) {
+      if ((int)gConfig.busStops.size() >= MAX_BUS_STOPS) return;
+      SavedBusStop bs;
+      strncpy(bs.arsId, id.c_str(), sizeof(bs.arsId) - 1);
+      bs.arsId[sizeof(bs.arsId) - 1] = '\0';
+      if (!label.empty()) {
+        strncpy(bs.name, label.c_str(), sizeof(bs.name) - 1);
+        bs.name[sizeof(bs.name) - 1] = '\0';
+      }
+      gConfig.busStops.push_back(bs);
+      storageSaveConfig(gConfig);
+      int newIdx = (int)gConfig.busStops.size() - 1;
+      stopSel = newIdx;
+      // Fetch immediately so official Korean stop name (stNm) auto-fills when blank!
+      openRegisteredStop(newIdx);
+    });
+  });
+}
+
+static void openRenameStopFlow(int idx) {
+  if (idx < 0 || idx >= (int)gConfig.busStops.size()) return;
+  SavedBusStop cur = gConfig.busStops[idx];
+  std::string title = std::string("Label for #") + cur.arsId;
+  gTextInput.open(title.c_str(), cur.name, false, [idx](const std::string& label) {
+    if (idx < 0 || idx >= (int)gConfig.busStops.size()) return;
+    strncpy(gConfig.busStops[idx].name, label.c_str(), sizeof(gConfig.busStops[idx].name) - 1);
+    gConfig.busStops[idx].name[sizeof(gConfig.busStops[idx].name) - 1] = '\0';
+    storageSaveConfig(gConfig);
+    xSemaphoreTake(busMutex, portMAX_DELAY);
+    if (activeArsId == gConfig.busStops[idx].arsId) {
+      activeStopName = label.empty() ? activeArsId : label;
+    }
+    xSemaphoreGive(busMutex);
+    gScreenDirty = true;
+  });
+}
+
+static void deleteStopAtIndex(int idx) {
+  if (idx < 0 || idx >= (int)gConfig.busStops.size()) return;
+  gConfig.busStops.erase(gConfig.busStops.begin() + idx);
+  if (gConfig.busStops.empty()) {
+    gConfig.busArsId[0] = '\0';
+    gConfig.busStopName[0] = '\0';
+    deleteMode = false;
+    stopSel = 0;
+  } else {
+    if (stopSel >= (int)gConfig.busStops.size()) stopSel = (int)gConfig.busStops.size() - 1;
+  }
+  storageSaveConfig(gConfig);
+  gScreenDirty = true;
 }
 
 // ===========================================================================
@@ -476,9 +415,9 @@ static void enqueueBusReq(BusReqType type, const char* arg = "") {
 void busBegin() {
   busMutex = xSemaphoreCreateMutex();
   busReqQueue = xQueueCreate(6, sizeof(BusReq));
-  if (gConfig.busArsId[0]) {
-    activeArsId = gConfig.busArsId;
-    activeStopName = gConfig.busStopName[0] ? gConfig.busStopName : gConfig.busArsId;
+  if (!gConfig.busStops.empty()) {
+    activeArsId = gConfig.busStops[0].arsId;
+    activeStopName = gConfig.busStops[0].name[0] ? gConfig.busStops[0].name : gConfig.busStops[0].arsId;
   }
   xTaskCreatePinnedToCoreWithCaps(
       busNetTask, "bus_net", 20480, nullptr, 2, &busTaskHandle, 0,
@@ -486,29 +425,50 @@ void busBegin() {
 }
 
 void busOnEnter() {
-  if (!initialLoadTriggered) {
-    initialLoadTriggered = true;
-    if (gConfig.busArsId[0]) {
-      enqueueBusReq(BusReqType::FETCH_ARRIVALS, gConfig.busArsId);
-    } else {
-      enqueueBusReq(BusReqType::FIND_NEAREST);
+  // Refresh active stop when entering BUS_ARRIVAL
+  if (gScreen == AppScreen::BUS_ARRIVAL && !activeArsId.empty() && !busBusy) {
+    if (arrivals.empty() || millis() - lastAutoRefreshMs > 25000) {
+      enqueueBusFetch(activeArsId.c_str());
     }
-  } else if (millis() - lastAutoRefreshMs > 25000 && !busBusy) {
-    enqueueBusReq(BusReqType::FETCH_ARRIVALS);
   }
 }
 
 void busLoop() {
+  // Persist auto-discovered official Korean stop name (stNm) safely on main loop
+  bool doSaveName = false;
+  std::string arsToFill, nameToFill;
+  if (busMutex && xSemaphoreTake(busMutex, 0) == pdTRUE) {
+    if (pendingAutoNameSave) {
+      pendingAutoNameSave = false;
+      arsToFill = pendingAutoNameArs;
+      nameToFill = pendingAutoNameVal;
+      doSaveName = true;
+    }
+    xSemaphoreGive(busMutex);
+  }
+  if (doSaveName && !arsToFill.empty() && !nameToFill.empty()) {
+    int idx = findSavedStopByArs(arsToFill);
+    if (idx >= 0 && gConfig.busStops[idx].name[0] == '\0') {
+      strncpy(gConfig.busStops[idx].name, nameToFill.c_str(), sizeof(gConfig.busStops[idx].name) - 1);
+      gConfig.busStops[idx].name[sizeof(gConfig.busStops[idx].name) - 1] = '\0';
+      storageSaveConfig(gConfig);
+      if (gScreen == AppScreen::BUS_STOPS) gScreenDirty = true;
+    }
+  }
+
   if (gScreen != AppScreen::BUS_ARRIVAL) return;
-  if (!busBusy && WiFi.status() == WL_CONNECTED && (millis() - lastAutoRefreshMs >= 45000)) {
+  if (!busBusy && !activeArsId.empty() && wifiMgrIsConnected() &&
+      (millis() - lastAutoRefreshMs >= 45000)) {
     lastAutoRefreshMs = millis();
-    enqueueBusReq(BusReqType::FETCH_ARRIVALS);
+    enqueueBusFetch(activeArsId.c_str());
   }
 }
 
 const char* busStatusShort() {
-  if (gConfig.busArsId[0]) return gConfig.busArsId;
-  return "Nearest Stop";
+  size_t n = gConfig.busStops.size();
+  if (n == 0) return "Add Stops";
+  snprintf(busShortBuf, sizeof(busShortBuf), "%u / %d stops", (unsigned)n, MAX_BUS_STOPS);
+  return busShortBuf;
 }
 
 void busSetApiKey(const char* key) {
@@ -521,10 +481,14 @@ void busSetApiKey(const char* key) {
 
 void busDumpDebug() {
   xSemaphoreTake(busMutex, portMAX_DELAY);
-  Serial.printf("[BUS_DBG] status='%s' arsId='%s' stop='%s' dist=%dm nearby=%u routes=%u keyLen=%u\n",
+  Serial.printf("[BUS_DBG] saved=%u status='%s' arsId='%s' stop='%s' routes=%u keyLen=%u\n",
+                (unsigned)gConfig.busStops.size(),
                 busStatus.c_str(), activeArsId.c_str(), activeStopName.c_str(),
-                activeDistM, (unsigned)nearbyStops.size(), (unsigned)arrivals.size(),
-                (unsigned)strlen(gConfig.busApiKey));
+                (unsigned)arrivals.size(), (unsigned)strlen(gConfig.busApiKey));
+  for (size_t i = 0; i < gConfig.busStops.size(); i++) {
+    Serial.printf("[BUS_STOP %u] #%s '%s'\n",
+                  (unsigned)i + 1, gConfig.busStops[i].arsId, gConfig.busStops[i].name);
+  }
   for (size_t i = 0; i < arrivals.size() && i < 8; i++) {
     const auto& a = arrivals[i];
     Serial.printf("[BUS_ROW %u] [%s] %s | next: %s (-> %s)\n",
@@ -534,7 +498,234 @@ void busDumpDebug() {
 }
 
 // ===========================================================================
-// BUS ARRIVAL SCREEN
+// REGISTERED BUS STOPS BIG-BUTTON GRID SCREEN (Up to 10 Stops)
+// ===========================================================================
+
+static void busStopGridMetrics(GfxRenderer& r, int& cols, int& rows,
+                               int& gx, int& gy, int& cw, int& ch) {
+  int sw = r.getScreenWidth();
+  int sh = r.getScreenHeight();
+  if (sw > sh) {
+    cols = 5;
+    rows = 2;
+  } else {
+    cols = 2;
+    rows = 5;
+  }
+  int pad = 10;
+  gx = pad;
+  gy = STATUS_BAR_H + (deleteMode ? 32 : 10);
+  int availW = sw - pad * 2;
+  int availH = sh - gy - BOTTOM_BAR_H - 10;
+  cw = availW / cols;
+  ch = availH / rows;
+}
+
+static int measureUtf8MonoPx(const char* s) {
+  if (!s) return 0;
+  int px = 0;
+  const char* p = s;
+  while (*p) {
+    uint32_t cp = nextUtf8Codepoint(p);
+    px += (cp >= 0x80) ? 16 : 8;
+  }
+  return px;
+}
+
+void drawBusStopsScreen(GfxRenderer& r, HalGPIO& gpio) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+  const bool tc = !gConfig.darkMode;
+  const int cnt = (int)gConfig.busStops.size();
+
+  r.clearScreen();
+  if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
+
+  char hdr[48];
+  snprintf(hdr, sizeof(hdr), "Bus Stops (%d/%d)", cnt, MAX_BUS_STOPS);
+  uiDrawStatusBar(r, gpio, hdr);
+
+  if (deleteMode) {
+    uiFillRect(r, 8, STATUS_BAR_H + 4, sw - 16, 22, tc);
+    uiText(r, FONT_SMALL, 16, STATUS_BAR_H + 8,
+           "DELETE MODE: Tap any stop button to remove it", sw - 32, !tc, EpdFontFamily::BOLD);
+  }
+
+  if (stopSel >= MAX_BUS_STOPS) stopSel = MAX_BUS_STOPS - 1;
+  if (stopSel < 0) stopSel = 0;
+
+  int cols, rows, gx, gy, cw, ch;
+  busStopGridMetrics(r, cols, rows, gx, gy, cw, ch);
+
+  for (int i = 0; i < MAX_BUS_STOPS; i++) {
+    int c = i % cols;
+    int row = i / cols;
+    int x = gx + c * cw + 4;
+    int y = gy + row * ch + 4;
+    int w = cw - 8;
+    int h = ch - 8;
+
+    if (i < cnt) {
+      // Registered Bus Stop Big Button
+      const SavedBusStop& st = gConfig.busStops[i];
+      bool sel = (i == stopSel);
+      bool invert = sel && !deleteMode;
+
+      if (invert) {
+        uiFillRect(r, x, y, w, h, tc);
+      } else {
+        r.drawRect(x, y, w, h, tc);
+        r.drawRect(x + 1, y + 1, w - 2, h - 2, tc);
+        if (deleteMode) r.drawRect(x + 2, y + 2, w - 4, h - 4, tc);
+      }
+
+      // Top corner slot badge
+      char badge[12];
+      if (deleteMode) snprintf(badge, sizeof(badge), "X #%d", i + 1);
+      else snprintf(badge, sizeof(badge), "%d", i + 1);
+      uiText(r, FONT_SMALL, x + 8, y + 6, badge, w - 16, invert ? !tc : tc, EpdFontFamily::BOLD);
+
+      // Centered Stop Name (UTF-8 Korean or ARS-ID) + ARS number below
+      const char* dispTitle = st.name[0] ? st.name : st.arsId;
+      char arsSub[24];
+      snprintf(arsSub, sizeof(arsSub), "ARS %s", st.arsId);
+
+      int titleH = 18;
+      int subH = r.getTextHeight(FONT_SMALL);
+      int gap = 8;
+      int blockY = y + (h - (titleH + gap + subH)) / 2 + 4;
+
+      int tPx = measureUtf8MonoPx(dispTitle);
+      int tx = x + (w - tPx) / 2;
+      if (tx < x + 6) tx = x + 6;
+      drawUtf8Mono(r, tx, blockY, dispTitle, w - 12, invert ? !tc : tc);
+
+      int swSub = r.getTextWidth(FONT_SMALL, arsSub);
+      int sx = x + (w - swSub) / 2;
+      if (sx < x + 6) sx = x + 6;
+      uiText(r, FONT_SMALL, sx, blockY + titleH + gap, arsSub, w - 12, invert ? !tc : tc);
+
+    } else if (i == cnt && cnt < MAX_BUS_STOPS) {
+      // Big "+ Add Stop" button in the next available slot
+      bool sel = (i == stopSel);
+      if (sel) {
+        uiFillRect(r, x, y, w, h, tc);
+      } else {
+        r.drawRect(x, y, w, h, tc);
+      }
+      const char* plusTitle = "+ Add Stop";
+      const char* plusSub = "Enter ARS-ID";
+      int th1 = r.getTextHeight(FONT_UI);
+      int th2 = r.getTextHeight(FONT_SMALL);
+      int by = y + (h - (th1 + 6 + th2)) / 2;
+      int tw1 = r.getTextWidth(FONT_UI, plusTitle, EpdFontFamily::BOLD);
+      int tw2 = r.getTextWidth(FONT_SMALL, plusSub);
+      uiText(r, FONT_UI, x + (w - tw1) / 2, by, plusTitle, w - 10, sel ? !tc : tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, x + (w - tw2) / 2, by + th1 + 6, plusSub, w - 10, sel ? !tc : tc);
+
+    } else {
+      // Subtle empty slot placeholder (tapping also opens Add Stop)
+      r.drawRect(x, y, w, h, tc);
+      char slotNum[16];
+      snprintf(slotNum, sizeof(slotNum), "Slot %d", i + 1);
+      int tw = r.getTextWidth(FONT_SMALL, slotNum);
+      uiText(r, FONT_SMALL, x + (w - tw) / 2, uiCenterY(r, FONT_SMALL, y, h), slotNum, w - 8, tc);
+    }
+  }
+
+  const char* b0 = (cnt < MAX_BUS_STOPS) ? "Add" : "Full";
+  const char* b1 = (cnt > 0) ? (deleteMode ? "Cancel" : "Delete") : "";
+  const char* b2 = (cnt > 0) ? "Rename" : "";
+  uiDrawBottomBar(r, b0, b1, b2, "Home");
+}
+
+void handleBusStopsSwipe(bool up) {
+  (void)up;
+  // All 10 big buttons fit on one screen (2x5 portrait / 5x2 landscape)
+}
+
+void handleBusStopsTap(GfxRenderer& r, int x, int y) {
+  const int cnt = (int)gConfig.busStops.size();
+  int bar = uiHitBottomBar(r, x, y);
+  if (bar >= 0) {
+    if (bar == 0) {
+      if (cnt < MAX_BUS_STOPS) openAddStopFlow();
+    } else if (bar == 1 && cnt > 0) {
+      deleteMode = !deleteMode;
+      gScreenDirty = true;
+    } else if (bar == 2 && cnt > 0) {
+      deleteMode = false;
+      int target = (stopSel >= 0 && stopSel < cnt) ? stopSel : 0;
+      openRenameStopFlow(target);
+    } else if (bar == 3) {
+      deleteMode = false;
+      gScreen = AppScreen::HOME;
+      gScreenDirty = true;
+    }
+    return;
+  }
+
+  int cols, rows, gx, gy, cw, ch;
+  busStopGridMetrics(r, cols, rows, gx, gy, cw, ch);
+  if (x >= gx && y >= gy && y < gy + rows * ch) {
+    int c = (x - gx) / cw;
+    int row = (y - gy) / ch;
+    if (c >= 0 && c < cols && row >= 0 && row < rows) {
+      int idx = row * cols + c;
+      if (idx >= 0 && idx < MAX_BUS_STOPS) {
+        if (idx < cnt) {
+          if (deleteMode) {
+            deleteStopAtIndex(idx);
+          } else {
+            openRegisteredStop(idx);
+          }
+        } else {
+          // Tapping "+ Add Stop" or any empty slot opens Add Stop registration
+          if (cnt < MAX_BUS_STOPS) openAddStopFlow();
+        }
+      }
+    }
+  }
+}
+
+void handleBusStopsKey(const KeyEvent& ev) {
+  if (!ev.pressed) return;
+  const int cnt = (int)gConfig.busStops.size();
+  const int navCount = (cnt < MAX_BUS_STOPS) ? (cnt + 1) : MAX_BUS_STOPS;
+
+  if (ev.hidCode == HID_KEY_ESCAPE) {
+    if (deleteMode) {
+      deleteMode = false;
+      gScreenDirty = true;
+    } else {
+      gScreen = AppScreen::HOME;
+      gScreenDirty = true;
+    }
+    return;
+  }
+  if (ev.hidCode == HID_KEY_UP || ev.hidCode == HID_KEY_LEFT) {
+    stopSel = (stopSel + navCount - 1) % navCount;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_DOWN || ev.hidCode == HID_KEY_RIGHT || ev.hidCode == HID_KEY_TAB) {
+    stopSel = (stopSel + 1) % navCount;
+    gScreenDirty = true;
+  } else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
+    if (stopSel < cnt) {
+      if (deleteMode) deleteStopAtIndex(stopSel);
+      else openRegisteredStop(stopSel);
+    } else if (cnt < MAX_BUS_STOPS) {
+      openAddStopFlow();
+    }
+  } else if ((ev.ascii == 'a' || ev.ascii == 'A') && cnt < MAX_BUS_STOPS) {
+    openAddStopFlow();
+  } else if ((ev.ascii == 'd' || ev.ascii == 'D') && cnt > 0) {
+    deleteMode = !deleteMode;
+    gScreenDirty = true;
+  }
+}
+
+// ===========================================================================
+// BUS ARRIVAL SCREEN (Live Arrivals for Selected Registered Stop)
 // ===========================================================================
 
 void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
@@ -547,26 +738,23 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   uiDrawStatusBar(r, gpio, "Bus Arrivals");
 
-  std::string arsSnap, nameSnap, updSnap, stSnap, citySnap;
-  int distSnap = -1;
+  std::string arsSnap, nameSnap, updSnap, stSnap;
   std::vector<BusArrivalRow> rowsSnap;
 
   xSemaphoreTake(busMutex, portMAX_DELAY);
   arsSnap = activeArsId;
   nameSnap = activeStopName;
-  distSnap = activeDistM;
   updSnap = lastUpdateTime;
   stSnap = busStatus;
-  citySnap = lastGeoCity;
   rowsSnap = arrivals;
   xSemaphoreGive(busMutex);
 
-  // Stop Header Banner (inverted black card, 52 px tall)
+  // Stop Header Banner (inverted black card, 52 px tall — tap to go back to Stops grid)
   const int cardY = STATUS_BAR_H + 4;
   const int cardH = 52;
   uiFillRect(r, 6, cardY, sw - 12, cardH, tc);
 
-  std::string titleText = nameSnap.empty() ? "Finding nearest bus stop..." : nameSnap;
+  std::string titleText = nameSnap.empty() ? (arsSnap.empty() ? "No Stop Selected" : ("ARS " + arsSnap)) : nameSnap;
   drawUtf8Mono(r, 14, cardY + 7, titleText.c_str(), sw - 110, !tc);
   if (!arsSnap.empty()) {
     char idBadge[20];
@@ -575,13 +763,8 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
   }
 
   char metaLine[96];
-  if (distSnap >= 0) {
-    snprintf(metaLine, sizeof(metaLine), "Nearest (%dm) | %s | Upd %s",
-             distSnap, stSnap.c_str(), updSnap.empty() ? "--:--" : updSnap.c_str());
-  } else {
-    snprintf(metaLine, sizeof(metaLine), "Saved Stop | %s | Upd %s",
-             stSnap.c_str(), updSnap.empty() ? "--:--" : updSnap.c_str());
-  }
+  snprintf(metaLine, sizeof(metaLine), "Saved Stop | %s | Upd %s",
+           stSnap.c_str(), updSnap.empty() ? "--:--" : updSnap.c_str());
   uiText(r, FONT_SMALL, 14, cardY + 30, metaLine, sw - 28, !tc);
 
   // Arrivals list
@@ -595,7 +778,7 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
            busBusy ? "Loading live bus arrivals..." : stSnap.c_str(),
            sw - 32, tc, EpdFontFamily::BOLD);
     uiText(r, FONT_SMALL, 16, listTop + 48,
-           "Tap 'Nearby' for stops around you or 'Search' for stop name/ID.",
+           "Tap 'Refresh' to retry or 'Stops' to pick another registered stop.",
            sw - 32, tc);
   } else {
     int maxScroll = ((int)rowsSnap.size() > maxVis) ? ((int)rowsSnap.size() - maxVis) : 0;
@@ -608,7 +791,7 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
 
       r.drawRect(6, y, sw - 12, rowH - 4, tc);
 
-      // Left Route Pill (100 px wide, inverted when arriving soon!)
+      // Left Route Pill (inverted when arriving soon!)
       const int pillW = 98;
       const int pillH = rowH - 12;
       const int pillX = 12;
@@ -618,7 +801,6 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
       } else {
         r.drawRect(pillX, pillY, pillW, pillH, tc);
       }
-      // Compute UTF-8 pixel width to center route name inside pill
       int rpx = 0;
       const char* rp = row.route.c_str();
       while (*rp) {
@@ -629,7 +811,6 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
       if (rtx < pillX + 4) rtx = pillX + 4;
       drawUtf8Mono(r, rtx, pillY + (pillH - 16) / 2, row.route.c_str(), pillW - 8, row.arrivingSoon ? !tc : tc);
 
-      // Right area: Line 1 = 1st Bus ETA, Line 2 = Direction + 2nd Bus ETA
       const int infoX = pillX + pillW + 10;
       const int infoW = sw - infoX - 12;
       std::string eta1 = row.msg1.empty() ? "정보없음" : row.msg1;
@@ -645,33 +826,7 @@ void drawBusArrivalScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Refresh", "Nearby", "Search", "Home");
-}
-
-static void openStopSearchInput() {
-  gTextInput.open("Stop Name (KR) or 5-digit ARS-ID", "", false, [](const std::string& v) {
-    if (v.empty()) return;
-    // If all digits (4-6 chars), treat as direct ARS-ID!
-    bool allDigits = (v.size() >= 4 && v.size() <= 6);
-    for (char c : v) if (c < '0' || c > '9') allDigits = false;
-    if (allDigits) {
-      strncpy(gConfig.busArsId, v.c_str(), sizeof(gConfig.busArsId) - 1);
-      gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
-      gConfig.busStopName[0] = '\0';
-      storageSaveConfig(gConfig);
-      xSemaphoreTake(busMutex, portMAX_DELAY);
-      activeArsId = v;
-      activeDistM = -1;
-      xSemaphoreGive(busMutex);
-      enqueueBusReq(BusReqType::FETCH_ARRIVALS, v.c_str());
-      gScreen = AppScreen::BUS_ARRIVAL;
-      gScreenDirty = true;
-    } else {
-      gScreen = AppScreen::BUS_STOPS;
-      gScreenDirty = true;
-      enqueueBusReq(BusReqType::SEARCH_NAME, v.c_str());
-    }
-  });
+  uiDrawBottomBar(r, "Refresh", "Stops", "Rename", "Home");
 }
 
 void handleBusArrivalSwipe(bool up) {
@@ -684,16 +839,13 @@ void handleBusArrivalTap(GfxRenderer& r, int x, int y) {
   int bar = uiHitBottomBar(r, x, y);
   if (bar >= 0) {
     if (bar == 0) {
-      enqueueBusReq(BusReqType::FETCH_ARRIVALS);
+      enqueueBusFetch(activeArsId.c_str());
     } else if (bar == 1) {
       gScreen = AppScreen::BUS_STOPS;
-      xSemaphoreTake(busMutex, portMAX_DELAY);
-      bool empty = nearbyStops.empty();
-      xSemaphoreGive(busMutex);
-      if (empty) enqueueBusReq(BusReqType::FIND_NEAREST);
       gScreenDirty = true;
     } else if (bar == 2) {
-      openStopSearchInput();
+      int idx = findSavedStopByArs(activeArsId);
+      if (idx >= 0) openRenameStopFlow(idx);
     } else if (bar == 3) {
       gScreen = AppScreen::HOME;
       gScreenDirty = true;
@@ -701,13 +853,9 @@ void handleBusArrivalTap(GfxRenderer& r, int x, int y) {
     return;
   }
 
-  // Tap stop header banner -> Nearby Stops
+  // Tap stop header banner -> back to Registered Stops grid
   if (y >= STATUS_BAR_H && y <= STATUS_BAR_H + 58) {
     gScreen = AppScreen::BUS_STOPS;
-    xSemaphoreTake(busMutex, portMAX_DELAY);
-    bool empty = nearbyStops.empty();
-    xSemaphoreGive(busMutex);
-    if (empty) enqueueBusReq(BusReqType::FIND_NEAREST);
     gScreenDirty = true;
     return;
   }
@@ -721,161 +869,10 @@ void handleBusArrivalTap(GfxRenderer& r, int x, int y) {
 
 void handleBusArrivalKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::BUS_STOPS; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_UP || ev.hidCode == HID_KEY_PGUP) { handleBusArrivalSwipe(false); }
   else if (ev.hidCode == HID_KEY_DOWN || ev.hidCode == HID_KEY_PGDN) { handleBusArrivalSwipe(true); }
   else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == 'r' || ev.ascii == 'R') {
-    enqueueBusReq(BusReqType::FETCH_ARRIVALS);
-  } else if (ev.ascii == 's' || ev.ascii == 'S') {
-    openStopSearchInput();
+    enqueueBusFetch(activeArsId.c_str());
   }
-}
-
-// ===========================================================================
-// NEARBY / SEARCH STOPS SCREEN
-// ===========================================================================
-
-static void pickStopAtIndex(int idx) {
-  BusStopInfo picked;
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  if (idx >= 0 && idx < (int)nearbyStops.size()) {
-    picked = nearbyStops[idx];
-    activeArsId = picked.arsId;
-    activeStopName = picked.name;
-    activeDistM = picked.distM;
-  }
-  xSemaphoreGive(busMutex);
-
-  if (!picked.arsId.empty()) {
-    strncpy(gConfig.busArsId, picked.arsId.c_str(), sizeof(gConfig.busArsId) - 1);
-    gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
-    strncpy(gConfig.busStopName, picked.name.c_str(), sizeof(gConfig.busStopName) - 1);
-    gConfig.busStopName[sizeof(gConfig.busStopName) - 1] = '\0';
-    storageSaveConfig(gConfig);
-    enqueueBusReq(BusReqType::FETCH_ARRIVALS, picked.arsId.c_str());
-    gScreen = AppScreen::BUS_ARRIVAL;
-    gScreenDirty = true;
-  }
-}
-
-void drawBusStopsScreen(GfxRenderer& r, HalGPIO& gpio) {
-  const int sw = r.getScreenWidth();
-  const int sh = r.getScreenHeight();
-  const bool tc = !gConfig.darkMode;
-
-  r.clearScreen();
-  if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
-
-  std::vector<BusStopInfo> stopsSnap;
-  std::string curIdSnap, stSnap;
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  stopsSnap = nearbyStops;
-  curIdSnap = activeArsId;
-  stSnap = busStatus;
-  xSemaphoreGive(busMutex);
-
-  char hdr[40];
-  snprintf(hdr, sizeof(hdr), "Bus Stops (%u)", (unsigned)stopsSnap.size());
-  uiDrawStatusBar(r, gpio, hdr);
-
-  const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 46;
-  int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
-  if (maxVis < 1) maxVis = 1;
-
-  if (stopSel >= (int)stopsSnap.size()) stopSel = stopsSnap.empty() ? 0 : (int)stopsSnap.size() - 1;
-  if (stopSel < 0) stopSel = 0;
-  int startIdx = (stopSel >= maxVis) ? (stopSel - maxVis + 1) : 0;
-
-  if (stopsSnap.empty()) {
-    uiText(r, FONT_UI, 16, listTop + 20, busBusy ? "Searching stops..." : stSnap.c_str(), sw - 32, tc, EpdFontFamily::BOLD);
-    uiText(r, FONT_SMALL, 16, listTop + 48, "Tap 'AutoNear' for nearest stops or 'Search' by name/ID.", sw - 32, tc);
-  } else {
-    for (int i = 0; i < maxVis && (startIdx + i) < (int)stopsSnap.size(); i++) {
-      int idx = startIdx + i;
-      int y = listTop + i * lineH;
-      bool sel = (idx == stopSel);
-      const auto& st = stopsSnap[idx];
-
-      if (sel) uiFillRect(r, 6, y, sw - 12, lineH - 4, tc);
-      else r.drawRect(6, y, sw - 12, lineH - 4, tc);
-
-      drawUtf8Mono(r, 12, y + 5, st.name.c_str(), sw - 96, sel ? !tc : tc);
-
-      char rightMeta[24];
-      if (st.distM >= 0) snprintf(rightMeta, sizeof(rightMeta), "%dm", st.distM);
-      else snprintf(rightMeta, sizeof(rightMeta), "#%s", st.arsId.c_str());
-      uiRightText(r, FONT_SMALL, sw - 14, y + 7, rightMeta, sel ? !tc : tc, EpdFontFamily::BOLD, 76);
-
-      char sub[48];
-      snprintf(sub, sizeof(sub), "ARS #%s%s", st.arsId.c_str(), (st.arsId == curIdSnap) ? "  [ACTIVE]" : "");
-      uiText(r, FONT_SMALL, 14, y + 25, sub, sw - 28, sel ? !tc : tc);
-    }
-  }
-
-  uiDrawBottomBar(r, "Select", "AutoNear", "Search", "Back");
-}
-
-void handleBusStopsSwipe(bool up) {
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  int cnt = (int)nearbyStops.size();
-  xSemaphoreGive(busMutex);
-  if (cnt <= 0) return;
-  if (up) stopSel = (stopSel + 4 < cnt) ? (stopSel + 4) : (cnt - 1);
-  else stopSel = (stopSel >= 4) ? (stopSel - 4) : 0;
-  gScreenDirty = true;
-}
-
-void handleBusStopsTap(GfxRenderer& r, int x, int y) {
-  int bar = uiHitBottomBar(r, x, y);
-  if (bar >= 0) {
-    if (bar == 0) {
-      pickStopAtIndex(stopSel);
-    } else if (bar == 1) {
-      gConfig.busArsId[0] = '\0';
-      gConfig.busStopName[0] = '\0';
-      gConfig.busLat = 0.0;
-      gConfig.busLon = 0.0;
-      storageSaveConfig(gConfig);
-      enqueueBusReq(BusReqType::FIND_NEAREST);
-      gScreen = AppScreen::BUS_ARRIVAL;
-      gScreenDirty = true;
-    } else if (bar == 2) {
-      openStopSearchInput();
-    } else if (bar == 3) {
-      gScreen = AppScreen::BUS_ARRIVAL;
-      gScreenDirty = true;
-    }
-    return;
-  }
-
-  const int listTop = STATUS_BAR_H + 8;
-  const int lineH = 46;
-  int maxVis = (r.getScreenHeight() - listTop - BOTTOM_BAR_H - 4) / lineH;
-  if (maxVis < 1) maxVis = 1;
-  int startIdx = (stopSel >= maxVis) ? (stopSel - maxVis + 1) : 0;
-  if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int row = (y - listTop) / lineH;
-    if (row >= 0 && row < maxVis) {
-      int idx = startIdx + row;
-      xSemaphoreTake(busMutex, portMAX_DELAY);
-      int cnt = (int)nearbyStops.size();
-      xSemaphoreGive(busMutex);
-      if (idx >= 0 && idx < cnt) {
-        stopSel = idx;
-        pickStopAtIndex(idx);
-      }
-    }
-  }
-}
-
-void handleBusStopsKey(const KeyEvent& ev) {
-  if (!ev.pressed) return;
-  xSemaphoreTake(busMutex, portMAX_DELAY);
-  int cnt = (int)nearbyStops.size();
-  xSemaphoreGive(busMutex);
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::BUS_ARRIVAL; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_UP && cnt > 0) { stopSel = (stopSel + cnt - 1) % cnt; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_DOWN && cnt > 0) { stopSel = (stopSel + 1) % cnt; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') { pickStopAtIndex(stopSel); }
 }

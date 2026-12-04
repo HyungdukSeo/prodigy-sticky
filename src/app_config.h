@@ -48,6 +48,12 @@ enum class TermProto : uint8_t {
 static constexpr int MAX_TERMINAL_PROFILES = 10;
 static constexpr int MAX_WIFI_PROFILES = 8;
 static constexpr int MAX_BOOKMARKS = 12;
+static constexpr int MAX_BUS_STOPS = 10;
+
+struct SavedBusStop {
+  char arsId[16] = "";
+  char name[48] = "";
+};
 
 struct TerminalProfile {
   bool used = false;
@@ -103,12 +109,13 @@ struct ProdigyConfig {
   // Native PePe AI Chat (SSE + /api/cmd mobile protocol)
   char pepeUrl[256] = "http://100.64.0.1:17810/?k=";
 
-  // Real-Time Bus Arrivals (Seoul OpenAPI / m.bus.go.kr)
+  // Real-Time Bus Arrivals (Seoul OpenAPI / m.bus.go.kr — up to 10 registered stops)
   char busApiKey[128] = "";
   char busArsId[16] = "";
   char busStopName[64] = "";
   double busLat = 0.0;
   double busLon = 0.0;
+  std::vector<SavedBusStop> busStops;
 
   // Terminal profiles (up to 10)
   TerminalProfile terminals[MAX_TERMINAL_PROFILES];

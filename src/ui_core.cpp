@@ -266,7 +266,7 @@ static const HomeAppDef HOME_APPS[HOME_APP_COUNT] = {
   { "Terminal",  "SSH / Telnet",      AppScreen::TERMINAL_LIST },
   { "PePe Chat", "AI Chat",           AppScreen::PEPE_CHAT },
   { "Notes",     "Memo & Voice",      AppScreen::NOTES_LIST },
-  { "Bus",       "Nearest Stop",      AppScreen::BUS_ARRIVAL },
+  { "Bus",       "Saved Stops",       AppScreen::BUS_STOPS },
   { "SD Apps",   "Sudoku & Sideload", AppScreen::SD_APPS },
   { "Settings",  "Wi-Fi / TS / BT",   AppScreen::SETTINGS },
 };
@@ -417,7 +417,7 @@ static const char* SETTINGS_LABELS[] = {
   "Orientation",
   "Dark Mode",
   "PePe AI Chat URL",
-  "Bus Stop (ARS-ID)",
+  "Bus Stops (Saved)",
   "Bus API Key",
   "Tailscale Auto-Connect",
   "SD Upload Server",
@@ -486,7 +486,7 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
         break;
       case 5: strcpy(val, gConfig.darkMode ? "Dark" : "Light"); break;
       case 6: strncpy(val, gConfig.pepeUrl, sizeof(val) - 1); break;
-      case 7: strcpy(val, gConfig.busArsId[0] ? gConfig.busArsId : "Auto Nearest"); break;
+      case 7: snprintf(val, sizeof(val), "%u / %d >", (unsigned)gConfig.busStops.size(), MAX_BUS_STOPS); break;
       case 8: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
       case 9: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
       case 10: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
@@ -548,12 +548,7 @@ static void toggleSetting(int idx) {
       });
       break;
     case 7:
-      gTextInput.open("Bus ARS-ID (empty=Auto Nearest)", gConfig.busArsId, false, [](const std::string& v) {
-        strncpy(gConfig.busArsId, v.c_str(), sizeof(gConfig.busArsId) - 1);
-        gConfig.busArsId[sizeof(gConfig.busArsId) - 1] = '\0';
-        gConfig.busStopName[0] = '\0';
-        storageSaveConfig(gConfig);
-      });
+      gScreen = AppScreen::BUS_STOPS;
       break;
     case 8:
       gTextInput.open("Seoul Bus OpenAPI Key", gConfig.busApiKey, false, [](const std::string& v) {

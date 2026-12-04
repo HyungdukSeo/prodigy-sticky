@@ -224,6 +224,28 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
     }
   }
 
+  cfg.busStops.clear();
+  const cJSON* busArr = cJSON_GetObjectItemCaseSensitive(root, "busStops");
+  if (cJSON_IsArray(busArr)) {
+    const cJSON* el = nullptr;
+    cJSON_ArrayForEach(el, busArr) {
+      if ((int)cfg.busStops.size() >= MAX_BUS_STOPS) break;
+      SavedBusStop bs;
+      copyStr(bs.arsId, sizeof(bs.arsId), el, "arsId");
+      copyStr(bs.name, sizeof(bs.name), el, "name");
+      if (bs.arsId[0]) cfg.busStops.push_back(bs);
+    }
+  }
+  // Auto-migrate legacy single busArsId into registered stops slot #1
+  if (cfg.busStops.empty() && cfg.busArsId[0]) {
+    SavedBusStop bs;
+    strncpy(bs.arsId, cfg.busArsId, sizeof(bs.arsId) - 1);
+    bs.arsId[sizeof(bs.arsId) - 1] = '\0';
+    strncpy(bs.name, cfg.busStopName, sizeof(bs.name) - 1);
+    bs.name[sizeof(bs.name) - 1] = '\0';
+    cfg.busStops.push_back(bs);
+  }
+
   cJSON_Delete(root);
   return true;
 }
@@ -254,6 +276,16 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddStringToObject(root, "busStopName", cfg.busStopName);
   cJSON_AddNumberToObject(root, "busLat", cfg.busLat);
   cJSON_AddNumberToObject(root, "busLon", cfg.busLon);
+  cJSON* busArr = cJSON_CreateArray();
+  for (const auto& bs : cfg.busStops) {
+    if (!bs.arsId[0]) continue;
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "arsId", bs.arsId);
+    cJSON_AddStringToObject(o, "name", bs.name);
+    cJSON_AddItemToArray(busArr, o);
+  }
+  cJSON_AddItemToObject(root, "busStops", busArr);
+
   cJSON_AddStringToObject(root, "sttProvider", cfg.sttProvider);
   cJSON_AddStringToObject(root, "sttApiKey", cfg.sttApiKey);
   cJSON_AddStringToObject(root, "sttUrl", cfg.sttUrl);

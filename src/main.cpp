@@ -155,7 +155,7 @@ static void cycleTopLevelApp(int delta) {
     AppScreen::TERMINAL_LIST,
     AppScreen::PEPE_CHAT,
     AppScreen::NOTES_LIST,
-    AppScreen::BUS_ARRIVAL,
+    AppScreen::BUS_STOPS,
     AppScreen::SD_APPS,
     AppScreen::SETTINGS
   };
@@ -256,8 +256,8 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
       case AppScreen::NOTES_EDIT:
         if (isRight) notesSaveAndClose();
         return;
-      case AppScreen::BUS_STOPS:
-        if (isRight) { gScreen = AppScreen::BUS_ARRIVAL; gScreenDirty = true; }
+      case AppScreen::BUS_ARRIVAL:
+        if (isRight) { gScreen = AppScreen::BUS_STOPS; gScreenDirty = true; }
         return;
       case AppScreen::PEPE_ROOMS:
         if (isRight) { gScreen = AppScreen::PEPE_CHAT; gScreenDirty = true; }
@@ -717,9 +717,8 @@ static void pollSerialCommands() {
           Serial.println("[CMD] BUS_KEY saved");
         }
       } else if (serialCmdBuf == "BUS_OPEN") {
-        gScreen = AppScreen::BUS_ARRIVAL;
+        gScreen = AppScreen::BUS_STOPS;
         gScreenDirty = true;
-        busOnEnter();
         Serial.println("[CMD] BUS_OPEN triggered");
       } else if (serialCmdBuf == "BUS_INFO") {
         busDumpDebug();
@@ -744,7 +743,8 @@ static void pollSerialCommands() {
         else if (dst == "SETTINGS") gScreen = AppScreen::SETTINGS;
         else if (dst == "PEPE") { pepeChatEnsureConnected(); gScreen = AppScreen::PEPE_CHAT; }
         else if (dst == "NOTES") { notesRefreshList(); gScreen = AppScreen::NOTES_LIST; }
-        else if (dst == "BUS") { gScreen = AppScreen::BUS_ARRIVAL; busOnEnter(); }
+        else if (dst == "BUS") { gScreen = AppScreen::BUS_STOPS; }
+        else if (dst == "BUS_ARR") { gScreen = AppScreen::BUS_ARRIVAL; busOnEnter(); }
         else if (dst == "SUDOKU") { gScreen = AppScreen::SUDOKU; sudokuOnEnter(); }
         else if (dst == "OTA") { otaUpdateRefreshList(); gScreen = AppScreen::OTA_UPDATE; }
         else if (dst == "VOICE") gScreen = AppScreen::VOICE_NOTE;
