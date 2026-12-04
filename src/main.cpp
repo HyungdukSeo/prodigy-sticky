@@ -345,7 +345,7 @@ static void renderCurrentScreen() {
 
   if (gScreen != lastDrawnScreen) {
     oskOverlayReady = false;
-    if (gScreen == AppScreen::WIFI && wifiMgrIsEnabled()) wifiMgrStartScan();
+    if (gScreen == AppScreen::WIFI && wifiMgrIsEnabled()) wifiMgrOnEnterScreen();
     if (gScreen == AppScreen::BLUETOOTH && bleIsEnabled() && !bleIsConnected() && !bleIsAutoRetrying()) {
       bleKbdStartScan();
     }

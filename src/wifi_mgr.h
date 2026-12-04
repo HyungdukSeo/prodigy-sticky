@@ -10,6 +10,7 @@ bool wifiMgrIsEnabled();
 void wifiMgrSetEnabled(bool en);
 bool wifiMgrIsConnected();
 void wifiMgrStartScan();
+void wifiMgrOnEnterScreen();
 
 void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio);
 void handleWifiTap(GfxRenderer& r, int x, int y);

@@ -4,6 +4,8 @@
 #include "storage_mgr.h"
 #include "rtc_clock.h"
 #include "tailscale_mgr.h"
+#include "screensaver.h"
+#include "voice_note.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -23,15 +25,66 @@ static std::vector<ScannedAp> apList;
 static int apSel = 0;
 static bool scanning = false;
 static unsigned long scanStartMs = 0;
+static unsigned long lastScanDoneMs = 0;
 static bool scanPausedAutoReconnect = false;
 static uint8_t scanRetriesLeft = 0;
 static unsigned long scanRetryAtMs = 0;
 static bool connecting = false;
+static bool connectingIsAuto = false;
 static unsigned long connectStartMs = 0;
 static std::string pendingSsid;
 static std::string pendingPass;
 static std::string statusLine = "Ready";
 static bool ntpSyncedOnce = false;
+
+// Smart fallback: when the active/saved AP disappears, scan in the background,
+// automatically roam to another saved AP if one is in range, and only open the
+// Wi-Fi Manager screen when NO saved AP is available (without interrupting work).
+static bool wasConnectedEver = false;
+static unsigned long disconnectedSinceMs = 0;
+static bool fallbackScanActive = false;
+static bool fallbackPromptDone = false;
+static bool pendingOpenWifiScreen = false;
+static std::vector<std::string> fallbackTriedSsids;
+
+static bool isTriedSsid(const std::string& ssid) {
+  for (const auto& s : fallbackTriedSsids) {
+    if (s == ssid) return true;
+  }
+  return false;
+}
+
+static bool canAutoOpenWifiScreen() {
+  if (screensaverIsActive()) return false;
+  if (gTextInput.isOpen()) return false;
+  if (quickSettingsIsOpen()) return false;
+  if (voiceNoteIsBusy() || voiceNoteOverlayActive()) return false;
+  if (gScreen == AppScreen::NOTES_EDIT ||
+      gScreen == AppScreen::TERMINAL_SESSION ||
+      gScreen == AppScreen::SUDOKU ||
+      gScreen == AppScreen::VOICE_NOTE ||
+      gScreen == AppScreen::OTA_UPDATE ||
+      gScreen == AppScreen::SCREENSAVER) {
+    return false;
+  }
+  return true;
+}
+
+static void openWifiScreenNowOrLater() {
+  if (gScreen == AppScreen::WIFI) {
+    gScreenDirty = true;
+    return;
+  }
+  if (canAutoOpenWifiScreen()) {
+    pendingOpenWifiScreen = false;
+    gScreen = AppScreen::WIFI;
+    gScreenDirty = true;
+    Serial.println("[WIFI] No saved AP in range -> opening Wi-Fi scan screen");
+  } else {
+    pendingOpenWifiScreen = true;
+    Serial.println("[WIFI] No saved AP in range -> deferred Wi-Fi screen until user is idle");
+  }
+}
 
 static const WifiProfile* findSavedWifi(const char* ssid) {
   for (const auto& wp : gConfig.wifiList) {
@@ -61,7 +114,7 @@ static void saveWifiCred(const char* ssid, const char* pass) {
   storageSaveConfig(gConfig);
 }
 
-static void beginConnect(const std::string& ssid, const std::string& pass) {
+static void beginConnect(const std::string& ssid, const std::string& pass, bool isAuto = false) {
   if (!gConfig.wifiEnabled) {
     gConfig.wifiEnabled = true;
     storageSaveConfig(gConfig);
@@ -75,11 +128,18 @@ static void beginConnect(const std::string& ssid, const std::string& pass) {
     scanRetryAtMs = 0;
     scanRetriesLeft = 0;
   }
+  fallbackScanActive = false;
+  pendingOpenWifiScreen = false;
+  if (!isAuto) {
+    fallbackPromptDone = false;
+    fallbackTriedSsids.clear();
+  }
   scanPausedAutoReconnect = false;
   WiFi.setAutoReconnect(true);
   pendingSsid = ssid;
   pendingPass = pass;
   connecting = true;
+  connectingIsAuto = isAuto;
   connectStartMs = millis();
   statusLine = "Connecting to " + ssid + "...";
   WiFi.disconnect(false);
@@ -91,12 +151,12 @@ static void autoConnectSavedWifi() {
   if (gConfig.lastWifiSsid[0]) {
     if (const WifiProfile* wp = findSavedWifi(gConfig.lastWifiSsid)) {
       Serial.printf("[WIFI] Auto-connecting to %s\n", wp->ssid);
-      beginConnect(wp->ssid, wp->pass);
+      beginConnect(wp->ssid, wp->pass, true);
       return;
     }
   }
   if (!gConfig.wifiList.empty()) {
-    beginConnect(gConfig.wifiList[0].ssid, gConfig.wifiList[0].pass);
+    beginConnect(gConfig.wifiList[0].ssid, gConfig.wifiList[0].pass, true);
   }
 }
 
@@ -133,7 +193,14 @@ void wifiMgrSetEnabled(bool en) {
     scanRetryAtMs = 0;
     scanRetriesLeft = 0;
     scanPausedAutoReconnect = false;
+    fallbackScanActive = false;
+    fallbackPromptDone = false;
+    pendingOpenWifiScreen = false;
+    fallbackTriedSsids.clear();
+    wasConnectedEver = false;
+    disconnectedSinceMs = 0;
     connecting = false;
+    connectingIsAuto = false;
     apList.clear();
     WiFi.scanDelete();
     WiFi.setAutoReconnect(false);
@@ -142,6 +209,11 @@ void wifiMgrSetEnabled(bool en) {
     statusLine = "Wi-Fi OFF";
   } else {
     Serial.println("[WIFI] Turning Wi-Fi ON...");
+    fallbackScanActive = false;
+    fallbackPromptDone = false;
+    pendingOpenWifiScreen = false;
+    fallbackTriedSsids.clear();
+    disconnectedSinceMs = 0;
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     statusLine = "Wi-Fi ON";
@@ -187,17 +259,21 @@ static int startScanAttempt() {
   return rc;
 }
 
-void wifiMgrStartScan() {
+static void startScanInternal(bool isFallback) {
   if (!gConfig.wifiEnabled) {
     statusLine = "Wi-Fi OFF - tap 'Wi-Fi ON' first";
     gScreenDirty = true;
     return;
   }
-  if ((scanning && (millis() - scanStartMs) < 10000) || scanRetryAtMs != 0) return;
+  if ((scanning && (millis() - scanStartMs) < 10000) || scanRetryAtMs != 0) {
+    if (isFallback) fallbackScanActive = true;
+    return;
+  }
 
+  fallbackScanActive = isFallback;
   scanRetryAtMs = 0;
-  scanRetriesLeft = 8;  // Up to ~2.8s non-blocking wait for any in-flight STA connect scan to finish
-  statusLine = "Scanning 2.4GHz APs...";
+  scanRetriesLeft = 8;
+  statusLine = isFallback ? "Searching saved Wi-Fi..." : "Scanning 2.4GHz APs...";
 
   int rc = startScanAttempt();
   if (rc == WIFI_SCAN_RUNNING || rc >= 0) {
@@ -207,7 +283,23 @@ void wifiMgrStartScan() {
     scanning = false;
     scanRetryAtMs = millis() + 350;
   }
-  gScreenDirty = true;
+  if (!isFallback || gScreen == AppScreen::WIFI) gScreenDirty = true;
+}
+
+void wifiMgrStartScan() {
+  pendingOpenWifiScreen = false;
+  startScanInternal(false);
+}
+
+void wifiMgrOnEnterScreen() {
+  if (!gConfig.wifiEnabled) return;
+  pendingOpenWifiScreen = false;
+  // If a fallback/background scan just populated apList within the last 8s, show it immediately!
+  if (!apList.empty() && lastScanDoneMs != 0 && (millis() - lastScanDoneMs) < 8000) {
+    gScreenDirty = true;
+    return;
+  }
+  startScanInternal(false);
 }
 
 void wifiMgrLoop() {
@@ -225,10 +317,17 @@ void wifiMgrLoop() {
       scanRetriesLeft--;
       scanRetryAtMs = millis() + 350;
     } else {
+      bool wasFb = fallbackScanActive;
+      fallbackScanActive = false;
       scanning = false;
       statusLine = "Scan failed - tap Scan to retry";
       Serial.println("[WIFI] Scan failed after all retries");
-      if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      if (wasFb) {
+        fallbackPromptDone = true;
+        openWifiScreenNowOrLater();
+      } else if (gScreen == AppScreen::WIFI) {
+        gScreenDirty = true;
+      }
     }
   }
 
@@ -270,12 +369,44 @@ void wifiMgrLoop() {
       });
       WiFi.scanDelete();
       scanning = false;
+      lastScanDoneMs = millis();
       apSel = 0;
       char buf[48];
       snprintf(buf, sizeof(buf), "Found %d networks", (int)apList.size());
       statusLine = buf;
-      Serial.printf("[WIFI] Scan done: %d unique APs (raw=%d)\n", (int)apList.size(), n);
-      if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      Serial.printf("[WIFI] Scan done: %d unique APs (raw=%d, fallback=%d)\n",
+                    (int)apList.size(), n, fallbackScanActive ? 1 : 0);
+
+      if (fallbackScanActive) {
+        fallbackScanActive = false;
+        // 1) Try to auto-roam to the strongest SAVED AP in range (skipping ones that just failed)
+        const WifiProfile* bestSaved = nullptr;
+        int bestRssi = -999;
+        for (const auto& ap : apList) {
+          if (!ap.saved) continue;
+          if (isTriedSsid(ap.ssid)) continue;
+          if (const WifiProfile* wp = findSavedWifi(ap.ssid.c_str())) {
+            if (ap.rssi > bestRssi) {
+              bestRssi = ap.rssi;
+              bestSaved = wp;
+            }
+          }
+        }
+        if (bestSaved) {
+          Serial.printf("[WIFI] Fallback roam -> saved AP '%s' (%ddBm)\n",
+                        bestSaved->ssid, bestRssi);
+          beginConnect(bestSaved->ssid, bestSaved->pass, true);
+        } else {
+          // 2) No reachable saved AP found -> stop background reconnect & open Wi-Fi scan UI!
+          fallbackPromptDone = true;
+          scanPausedAutoReconnect = false;
+          WiFi.setAutoReconnect(false);
+          statusLine = "No saved AP - pick a Wi-Fi";
+          openWifiScreenNowOrLater();
+        }
+      } else if (gScreen == AppScreen::WIFI) {
+        gScreenDirty = true;
+      }
     } else if (n == WIFI_SCAN_FAILED) {
       WiFi.scanDelete();
       scanning = false;
@@ -284,38 +415,93 @@ void wifiMgrLoop() {
         scanRetryAtMs = millis() + 350;
         Serial.println("[WIFI] Scan failed once -> auto-retrying...");
       } else {
+        bool wasFb = fallbackScanActive;
+        fallbackScanActive = false;
         statusLine = "Scan failed - tap Scan to retry";
         Serial.println("[WIFI] Scan failed after retry");
-        if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+        if (wasFb) {
+          fallbackPromptDone = true;
+          openWifiScreenNowOrLater();
+        } else if (gScreen == AppScreen::WIFI) {
+          gScreenDirty = true;
+        }
       }
     }
   }
 
+  // If user left a busy screen (Notes/Voice/Screensaver) while a Wi-Fi prompt was pending
+  if (pendingOpenWifiScreen && !connecting && WiFi.status() != WL_CONNECTED &&
+      (gScreen == AppScreen::HOME || gScreen == AppScreen::SETTINGS) &&
+      canAutoOpenWifiScreen()) {
+    openWifiScreenNowOrLater();
+  }
+
   // When user leaves Wi-Fi Manager without picking an AP, resume saved auto-reconnect
+  // ONLY if we haven't already determined that no saved AP is in range!
   if (scanPausedAutoReconnect && !scanning && scanRetryAtMs == 0 &&
       !connecting && gScreen != AppScreen::WIFI && WiFi.status() != WL_CONNECTED) {
     scanPausedAutoReconnect = false;
-    WiFi.setAutoReconnect(true);
-    autoConnectSavedWifi();
+    if (!fallbackPromptDone && !gConfig.wifiList.empty()) {
+      WiFi.setAutoReconnect(true);
+      autoConnectSavedWifi();
+    }
+  }
+
+  const wl_status_t st = WiFi.status();
+  if (st == WL_CONNECTED) {
+    wasConnectedEver = true;
+    disconnectedSinceMs = 0;
+    fallbackPromptDone = false;
+    pendingOpenWifiScreen = false;
+    fallbackTriedSsids.clear();
   }
 
   if (connecting) {
-    wl_status_t st = WiFi.status();
+    const unsigned long timeoutMs = connectingIsAuto ? 8000 : 15000;
     if (st == WL_CONNECTED) {
       connecting = false;
+      connectingIsAuto = false;
       saveWifiCred(pendingSsid.c_str(), pendingPass.c_str());
       statusLine = "Connected: " + std::string(WiFi.localIP().toString().c_str());
       rtcSyncFromNtp();
       ntpSyncedOnce = true;
       gScreenDirty = true;
-    } else if (millis() - connectStartMs > 15000) {
+    } else if (millis() - connectStartMs > timeoutMs) {
       connecting = false;
-      statusLine = "Connection timeout: " + pendingSsid;
-      if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      const bool wasAuto = connectingIsAuto;
+      connectingIsAuto = false;
+      if (wasAuto && !fallbackPromptDone) {
+        if (!pendingSsid.empty() && !isTriedSsid(pendingSsid)) {
+          fallbackTriedSsids.push_back(pendingSsid);
+        }
+        Serial.printf("[WIFI] Auto-connect timeout (%s) -> scanning for other saved APs\n",
+                      pendingSsid.c_str());
+        startScanInternal(true);
+      } else {
+        statusLine = "Connection timeout: " + pendingSsid;
+        if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      }
     }
-  } else if (WiFi.status() == WL_CONNECTED && !ntpSyncedOnce) {
-    rtcSyncFromNtp();
-    ntpSyncedOnce = true;
+  } else if (st == WL_CONNECTED) {
+    if (!ntpSyncedOnce) {
+      rtcSyncFromNtp();
+      ntpSyncedOnce = true;
+    }
+  } else if (!scanning && scanRetryAtMs == 0 && !fallbackPromptDone) {
+    // Disconnected while Wi-Fi is ON:
+    // - If a previously connected AP vanished, wait 6s for brief hiccup recovery, then fallback-scan!
+    // - If no saved APs exist at all, wait 2.5s after boot then scan & open Wi-Fi Manager.
+    const unsigned long now = millis();
+    if (disconnectedSinceMs == 0) disconnectedSinceMs = now;
+    const unsigned long waitMs = gConfig.wifiList.empty() ? 2500 : 6000;
+    if ((wasConnectedEver || gConfig.wifiList.empty()) && (now - disconnectedSinceMs) >= waitMs) {
+      disconnectedSinceMs = 0;
+      if (gConfig.lastWifiSsid[0] && !isTriedSsid(gConfig.lastWifiSsid)) {
+        fallbackTriedSsids.push_back(gConfig.lastWifiSsid);
+      }
+      Serial.println("[WIFI] Connection lost -> running fallback scan for saved APs");
+      startScanInternal(true);
+    }
   }
 }
 
