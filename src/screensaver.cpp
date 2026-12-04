@@ -217,9 +217,9 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
     }
     if (needRedraw) {
       partialRefreshCount++;
-      if (partialRefreshCount >= 15) {
+      if (partialRefreshCount >= 30) {
         partialRefreshCount = 0;
-        gForceFullRefresh = true;  // Periodic full clear to avoid E-Ink ghosting
+        gForceFullRefresh = true;  // Clean anti-ghosting full clear once every 30 min
       }
       gScreenDirty = true;
     }
@@ -399,60 +399,26 @@ static bool drawBmpPhoto(GfxRenderer& r, const std::string& path) {
 // Main Screensaver / Sleep Cover Renderer
 // ===========================================================================
 
-void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
+void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bool sleepCover) {
   const int sw = r.getScreenWidth();
   const int sh = r.getScreenHeight();
   const bool landscape = (sw > sh);
   const bool tc = !gConfig.darkMode;
 
-  pollSht40IfDue(false);
-
   r.clearScreen();
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
 
-  char timeStr[16], dateStr[40];
-  rtcFormatHHMM(timeStr, sizeof(timeStr));
-  rtcFormatDate(dateStr, sizeof(dateStr));
-
-  // Style 1: microSD Photo Frame (/prodigy/photos/*.bmp)
-  if (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::SD_PHOTOS) {
-    if (!photosScanned) scanPhotos();
-    if (!photoPaths.empty()) {
-      r.clearScreen();  // Photo always draws on crisp white paper
-      if (drawBmpPhoto(r, photoPaths[photoIndex % (int)photoPaths.size()])) {
-        // Subtle crisp corner pill with date + status (omit stale HH:MM on photo sleep cover)
-        char pill[64];
-        if (sleepCover) {
-          snprintf(pill, sizeof(pill), "%s | Sleeping", dateStr);
-        } else {
-          snprintf(pill, sizeof(pill), "%s | %s | %d%%", timeStr, dateStr, gpio.getBatteryPercentage());
-        }
-        int pw = r.getTextWidth(FONT_SMALL, pill, EpdFontFamily::BOLD) + 20;
-        if (pw > sw - 24) pw = sw - 24;
-        int px = (sw - pw) / 2;
-        int py = sh - 38;
-        uiFillRect(r, px, py, pw, 28, false);
-        r.drawRect(px, py, pw, 28, true);
-        r.drawRect(px + 1, py + 1, pw - 2, 26, true);
-        uiText(r, FONT_SMALL, px + 10, py + 6, pill, pw - 20, true, EpdFontFamily::BOLD);
-        return;
-      }
-    }
-    // Fall through to Clock + Info if no BMP photos exist yet
-  }
-
-  // Top minimal status strip (no standard app chrome — clean desk display look)
-  bool usbOn = screensaverIsUsbPowered(gpio);
+  // Top minimal status strip
   char topL[64];
   if (sleepCover) {
     snprintf(topL, sizeof(topL), "PRODIGY STICKY  |  SLEEP");
   } else {
-    snprintf(topL, sizeof(topL), "PRODIGY STICKY  |  %s", usbOn ? "USB DESK" : "BATTERY");
+    snprintf(topL, sizeof(topL), "PRODIGY STICKY  |  %s", snap.usbOn ? "USB DESK" : "BATTERY");
   }
   uiText(r, FONT_SMALL, 18, 14, topL, sw - 180, tc, EpdFontFamily::BOLD);
 
   char topR[64];
-  int bat = gpio.getBatteryPercentage();
+  int bat = snap.batPct;
   if (sleepCover) {
     snprintf(topR, sizeof(topR), "BAT %d%%", bat);
   } else {
@@ -472,24 +438,24 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
   int clockY = landscape
                    ? (minimal ? (sh / 2 - digitH / 2 - 22) : 64)
                    : (minimal ? (sh / 2 - digitH / 2 - 40) : 136);
-  drawBigTime(r, sw / 2, clockY, digitW, digitH, stroke, timeStr, tc);
+  drawBigTime(r, sw / 2, clockY, digitW, digitH, stroke, snap.timeStr, tc);
 
   // Date centered below clock
   int dateY = clockY + digitH + (landscape ? 20 : 32);
-  int dateW = r.getTextWidth(FONT_LARGE, dateStr, EpdFontFamily::BOLD);
-  r.drawText(FONT_LARGE, (sw - dateW) / 2, dateY, dateStr, tc, EpdFontFamily::BOLD);
+  int dateW = r.getTextWidth(FONT_LARGE, snap.dateStr, EpdFontFamily::BOLD);
+  r.drawText(FONT_LARGE, (sw - dateW) / 2, dateY, snap.dateStr, tc, EpdFontFamily::BOLD);
 
   // Indoor Temperature & Humidity (SHT40)
   int envY = dateY + 34;
-  if (shtValid) {
+  if (snap.shtValid) {
     char envStr[64];
-    snprintf(envStr, sizeof(envStr), "Indoor  %.1f C   |   %.0f%% RH", shtTempC, shtHumPct);
+    snprintf(envStr, sizeof(envStr), "Indoor  %.1f C   |   %.0f%% RH", snap.tempC, snap.humPct);
     int envW = r.getTextWidth(FONT_BODY, envStr);
     r.drawText(FONT_BODY, (sw - envW) / 2, envY, envStr, tc);
     envY += 32;
   }
 
-  // Info Dashboard Card (Clock + Info style — local live sensors & battery, no stale bus info)
+  // Info Dashboard Card (Clock + Info style — local live sensors & battery)
   if (!minimal) {
     int cardX = 24;
     int cardW = sw - 48;
@@ -504,7 +470,7 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
       int iy = cardY + 14;
       char batLine[48];
       snprintf(batLine, sizeof(batLine), "Battery  %d%%  (%s)",
-               bat, usbOn ? "USB" : (sleepCover ? "Sleep" : "BAT"));
+               bat, snap.usbOn ? "USB" : (sleepCover ? "Sleep" : "BAT"));
       uiText(r, FONT_UI, cardX + 14, iy, batLine, cardW / 2, tc, EpdFontFamily::BOLD);
 
       int barW = landscape ? 180 : 140;
@@ -521,7 +487,7 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
       // Row 2: Radio / Network status
       char netLine[96];
       if (sleepCover) {
-        snprintf(netLine, sizeof(netLine), "Radio: OFF (Deep Sleep)  |  Clock: 1m RTC Wake");
+        snprintf(netLine, sizeof(netLine), "Radio: OFF (Deep Sleep)  |  Clock: 1m Partial Wake");
       } else {
         snprintf(netLine, sizeof(netLine), "Tailscale: %s  |  Notes: %d",
                  tailscaleIsConnected() ? tailscaleStatusShort() : "Standby",
@@ -534,8 +500,8 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
       if (!landscape && iy + 22 < cardY + cardH) {
         char polLine[96];
         snprintf(polLine, sizeof(polLine), "Mode: %s (%s)",
-                 gConfig.batteryAutoSleep ? "Hybrid (USB=Desk, Bat=1m Sleep)" : "Always Desk Clock",
-                 screensaverTimeoutLabel(gConfig.screensaverMin));
+                 snap.batAutoSleep ? "Hybrid (USB=Desk, Bat=1m Sleep)" : "Always Desk Clock",
+                 screensaverTimeoutLabel(snap.ssMin));
         uiText(r, FONT_SMALL, cardX + 14, iy, polLine, cardW - 28, tc);
       }
     }
@@ -544,10 +510,60 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover) {
   // Bottom wake prompt
   const char* footer = sleepCover
                            ? (bat < 10 ? "Low Battery Sleep  -  Press Power to wake"
-                                       : "1m Auto-Refresh Sleep  -  Press Power to wake")
+                                       : "1m Partial-Refresh Sleep  -  Press Power to wake")
                            : "Tap screen or press any button to wake";
   int fw = r.getTextWidth(FONT_SMALL, footer);
   r.drawText(FONT_SMALL, (sw - fw) / 2, sh - 30, footer, tc);
+}
+
+void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
+                           ScreensaverSnap* outSnap) {
+  const int sw = r.getScreenWidth();
+  const int sh = r.getScreenHeight();
+
+  pollSht40IfDue(false);
+
+  ScreensaverSnap snap;
+  snap.valid = true;
+  rtcFormatHHMM(snap.timeStr, sizeof(snap.timeStr));
+  rtcFormatDate(snap.dateStr, sizeof(snap.dateStr));
+  snap.shtValid = shtValid;
+  snap.tempC = shtTempC;
+  snap.humPct = shtHumPct;
+  snap.batPct = gpio.getBatteryPercentage();
+  snap.usbOn = screensaverIsUsbPowered(gpio);
+  snap.ssMin = gConfig.screensaverMin;
+  snap.batAutoSleep = gConfig.batteryAutoSleep;
+
+  // Style 1: microSD Photo Frame (/prodigy/photos/*.bmp)
+  if (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::SD_PHOTOS) {
+    if (!photosScanned) scanPhotos();
+    if (!photoPaths.empty()) {
+      r.clearScreen();  // Photo always draws on crisp white paper
+      if (drawBmpPhoto(r, photoPaths[photoIndex % (int)photoPaths.size()])) {
+        char pill[64];
+        if (sleepCover) {
+          snprintf(pill, sizeof(pill), "%s | Sleeping", snap.dateStr);
+        } else {
+          snprintf(pill, sizeof(pill), "%s | %s | %d%%", snap.timeStr, snap.dateStr, snap.batPct);
+        }
+        int pw = r.getTextWidth(FONT_SMALL, pill, EpdFontFamily::BOLD) + 20;
+        if (pw > sw - 24) pw = sw - 24;
+        int px = (sw - pw) / 2;
+        int py = sh - 38;
+        uiFillRect(r, px, py, pw, 28, false);
+        r.drawRect(px, py, pw, 28, true);
+        r.drawRect(px + 1, py + 1, pw - 2, 26, true);
+        uiText(r, FONT_SMALL, px + 10, py + 6, pill, pw - 20, true, EpdFontFamily::BOLD);
+        if (outSnap) { *outSnap = snap; outSnap->valid = false; }
+        return;
+      }
+    }
+    // Fall through to Clock + Info if no BMP photos exist yet
+  }
+
+  if (outSnap) *outSnap = snap;
+  drawScreensaverFromSnapshot(r, snap, sleepCover);
 }
 
 void screensaverDumpDebug(const HalGPIO& gpio) {

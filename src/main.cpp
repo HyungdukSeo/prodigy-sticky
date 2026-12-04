@@ -62,6 +62,10 @@ RTC_DATA_ATTR static uint8_t rtcWakeScreen = 0;
 RTC_DATA_ATTR static uint8_t rtcWakeOrient = 0;
 RTC_DATA_ATTR static uint8_t rtcWakeStyle = 0;
 RTC_DATA_ATTR static bool rtcWakeDark = false;
+RTC_DATA_ATTR static uint16_t rtcWakeSsMin = 5;
+RTC_DATA_ATTR static bool rtcWakeBatAutoSleep = true;
+RTC_DATA_ATTR static uint8_t rtcPartialTicks = 0;
+RTC_DATA_ATTR static ScreensaverSnap rtcPrevSnap = {};
 
 static uint64_t secondsUntilNextMinute() {
   time_t now = time(nullptr);
@@ -384,6 +388,9 @@ static void enterDeepSleepClean() {
   rtcWakeOrient = (uint8_t)gConfig.orientation;
   rtcWakeStyle = gConfig.screensaverStyle;
   rtcWakeDark = gConfig.darkMode;
+  rtcWakeSsMin = gConfig.screensaverMin;
+  rtcWakeBatAutoSleep = gConfig.batteryAutoSleep;
+  rtcPartialTicks = 0;
 
   terminalDisconnect();
   pepeChatDisconnect();
@@ -397,8 +404,9 @@ static void enterDeepSleepClean() {
     gRenderer.pollRefresh();
     delay(2);
   }
-  // Draw Smart Hybrid Sleep Cover (Clock + SHT40 Temp/Humidity OR microSD Photo Frame)
-  drawScreensaverScreen(gRenderer, gGpio, true);
+  // Draw Smart Hybrid Sleep Cover (initial clean FULL_REFRESH + save RTC snapshot
+  // so subsequent 1-minute RTC wakes run flicker-free differential FAST_REFRESH!)
+  drawScreensaverScreen(gRenderer, gGpio, true, &rtcPrevSnap);
   gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
   gDisplay.deepSleep();
 
@@ -834,13 +842,17 @@ static void pollSerialCommands() {
 }
 
 static void handleLowPowerClockWake() {
-  // Ultra-fast headless 1-minute clock refresh (~1.8s awake, NO Wi-Fi/BLE/SD/Touch!)
+  // Ultra-fast headless 1-minute clock refresh (~0.8s partial / ~1.8s full every 30m,
+  // NO Wi-Fi/BLE/SD/Touch!). Uses SSD1677 hardware differential partial refresh (0xFF)
+  // by seeding RED RAM with the exact previous frame from RTC memory -> ZERO screen flash!
   gGpio.beginLowPowerClockWake();
   rtcBegin();
 
   gConfig.orientation = (Orientation)(rtcWakeOrient <= 3 ? rtcWakeOrient : 0);
   gConfig.screensaverStyle = (rtcWakeStyle <= 2 ? rtcWakeStyle : 0);
   gConfig.darkMode = rtcWakeDark;
+  gConfig.screensaverMin = rtcWakeSsMin;
+  gConfig.batteryAutoSleep = rtcWakeBatAutoSleep;
 
   gDisplay.begin();
   uiSetupFonts(gRenderer);
@@ -852,8 +864,25 @@ static void handleLowPowerClockWake() {
   }
 
   int bat = gGpio.getBatteryPercentage();
-  drawScreensaverScreen(gRenderer, gGpio, true);
-  gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
+  rtcPartialTicks++;
+  bool doPartial = (rtcWakeMagic == RTC_WAKE_MAGIC) && rtcPrevSnap.valid && (rtcPartialTicks < 30);
+
+  if (doPartial) {
+    // 1) Reconstruct exact previous frame on glass & load into SSD1677 RED RAM (invisible, 21ms)
+    drawScreensaverFromSnapshot(gRenderer, rtcPrevSnap, true);
+    gDisplay.cleanupGrayscaleBuffers(gDisplay.getFrameBuffer());
+
+    // 2) Draw updated clock/SHT40/battery into BW RAM & run flicker-free differential FAST_REFRESH (0xFF)
+    ScreensaverSnap curSnap = {};
+    drawScreensaverScreen(gRenderer, gGpio, true, &curSnap);
+    rtcPrevSnap = curSnap;
+    gDisplay.displayBuffer(HalDisplay::FAST_REFRESH, true);
+  } else {
+    // Periodic clean full refresh once every 30 minutes (or first wake without snapshot)
+    rtcPartialTicks = 0;
+    drawScreensaverScreen(gRenderer, gGpio, true, &rtcPrevSnap);
+    gDisplay.displayBuffer(HalDisplay::FULL_REFRESH, true);
+  }
   gDisplay.deepSleep();
 
   // If battery drops below 10%, stop periodic clock ticks to preserve battery
@@ -948,9 +977,15 @@ void loop() {
     enterDeepSleepClean();
   }
 
-  if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 60000)) {
+  if (gScreen == AppScreen::HOME && (millis() - lastClockTickMs >= 1000)) {
     lastClockTickMs = millis();
-    gScreenDirty = true;
+    static unsigned long lastHomeMinKey = 0;
+    time_t tnow = time(nullptr);
+    unsigned long minKey = (tnow > 1700000000) ? (unsigned long)(tnow / 60) : (millis() / 60000);
+    if (minKey != lastHomeMinKey) {
+      lastHomeMinKey = minKey;
+      gScreenDirty = true;  // Differential FAST_REFRESH: updates only HH:MM without flashing!
+    }
   }
 
   if (gRenderer.isRefreshing()) {
