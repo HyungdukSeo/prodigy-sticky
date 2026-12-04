@@ -56,13 +56,21 @@ for **Seeed Studio reTerminal Sticky** (`ESP32-S3R8` · `32 MB Flash` · `8 MB O
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
-      <img src="docs/screenshots/ota_update.png" alt="Wireless SD OTA Firmware Updater" width="52%"/>
-      <br/><sub><b>On-Device Dual-Slot A/B OTA Updater</b><br/>Tailscale/Wi-Fi `:8080` Web Upload → `app0 ↔ app1` safe flashing with rollback</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/bus_stops.png" alt="Bus Stops 10-Slot Big Button Grid" width="100%"/>
+      <br/><sub><b>Bus Stops (10-Slot Grid)</b><br/>Big touch buttons for up to 10 registered ARS-IDs</sub>
     </td>
-    <td align="center" colspan="2">
-      <img src="docs/screenshots/sd_apps.png" alt="SD Apps & Sideload Launcher" width="52%"/>
-      <br/><sub><b>SD Apps &amp; Sideload Launcher</b><br/>Play built-in Sudoku or flash `/apps/*.bin` to `ota_1`</sub>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/ota_update.png" alt="Wireless SD OTA Firmware Updater" width="100%"/>
+      <br/><sub><b>Dual-Slot A/B OTA Updater</b><br/>Tailscale/Wi-Fi `:8080` Web Upload → `app0 ↔ app1`</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/sd_apps.png" alt="SD Apps & Sideload Launcher" width="100%"/>
+      <br/><sub><b>SD Apps &amp; Sideload</b><br/>Play built-in Sudoku or flash `/apps/*.bin` to `ota_1`</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/screensaver.png" alt="Smart Hybrid Desk Clock" width="100%"/>
+      <br/><sub><b>Flicker-Free 1m Clock</b><br/>SSD1677 differential partial refresh (USB &amp; Deep Sleep)</sub>
     </td>
   </tr>
 </table>
