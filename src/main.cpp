@@ -30,6 +30,7 @@
 #include "screensaver.h"
 #include "voice_note.h"
 #include <esp_sleep.h>
+#include <mbedtls/base64.h>
 
 // Global state
 ProdigyConfig gConfig;
@@ -413,6 +414,11 @@ static void pollPhysicalButtons() {
   bool dnDown = gGpio.isPressed(HalGPIO::BTN_DOWN);
   if (upDown && dnDown) {
     screensaverNoteActivity();
+    if (pwrVoiceStarted) {
+      pwrVoiceStarted = false;
+      pwrDownMs = 0;
+      voiceNoteCancel();
+    }
     if (!chordActive) {
       chordActive = true;
       chordDownMs = millis();
@@ -460,14 +466,18 @@ static void pollPhysicalButtons() {
       pwrDownMs = millis();
       pwrVoiceStarted = false;
     } else if (!pwrVoiceStarted && (millis() - pwrDownMs >= 350)) {
-      pwrVoiceStarted = true;
       screensaverNoteActivity();
       quickSettingsClose();
       if (gTextInput.isOpen()) gTextInput.close();
-      if (gScreen == AppScreen::PEPE_CHAT) {
-        voiceNoteStartInlineForChat(true);
+      bool started = (gScreen == AppScreen::PEPE_CHAT)
+                         ? voiceNoteStartInlineForChat(true)
+                         : voiceNoteStartRecording(true);
+      if (started) {
+        pwrVoiceStarted = true;
       } else {
-        voiceNoteStartRecording(true);
+        // Already busy (transcribing) — ignore release so we don't fire ENTER
+        pwrIgnoreUntilRelease = true;
+        pwrDownMs = 0;
       }
     }
   } else if (pwrDownMs != 0) {
@@ -592,9 +602,46 @@ static void pollSerialCommands() {
       } else if (serialCmdBuf == "VOICE_TEST") {
         Serial.println("[CMD] VOICE_TEST: recording 2s inline for PePe Chat...");
         gScreen = AppScreen::PEPE_CHAT;
-        voiceNoteStartInlineForChat(false);
-        delay(2000);
-        voiceNoteStopAndTranscribe();
+        if (voiceNoteStartInlineForChat(false)) {
+          delay(2000);
+          voiceNoteStopAndTranscribe();
+        } else {
+          Serial.println("[CMD] VOICE_TEST skipped (busy)");
+        }
+      } else if (serialCmdBuf.startsWith("VOICE_STRESS")) {
+        int runs = 5;
+        if (serialCmdBuf.length() > 12) {
+          int v = serialCmdBuf.substring(12).toInt();
+          if (v >= 1 && v <= 10) runs = v;
+        }
+        Serial.printf("[CMD] VOICE_STRESS starting %d sequential inline PePe Chat STT runs...\n", runs);
+        gScreen = AppScreen::PEPE_CHAT;
+        for (int i = 1; i <= runs; i++) {
+          Serial.printf("[STRESS %d/%d] START heap=%u maxBlk=%u psram=%u\n",
+                        i, runs,
+                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+          if (!voiceNoteStartInlineForChat(false)) {
+            Serial.printf("[STRESS %d/%d] FAILED TO START (busy)\n", i, runs);
+            break;
+          }
+          delay(1500);
+          voiceNoteStopAndTranscribe();
+          unsigned long w0 = millis();
+          while (voiceNoteIsBusy() && (millis() - w0 < 45000)) {
+            voiceNoteLoop();
+            delay(50);
+          }
+          voiceNoteLoop();
+          Serial.printf("[STRESS %d/%d] END busy=%d heap=%u maxBlk=%u psram=%u\n",
+                        i, runs, voiceNoteIsBusy() ? 1 : 0,
+                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+          delay(500);
+        }
+        Serial.println("[CMD] VOICE_STRESS complete");
       } else if (serialCmdBuf.startsWith("STT_CFG ")) {
         String rest = serialCmdBuf.substring(8);
         int sp = rest.indexOf(' ');
@@ -650,6 +697,59 @@ static void pollSerialCommands() {
         Serial.println("[CMD] BUS_OPEN triggered");
       } else if (serialCmdBuf == "BUS_INFO") {
         busDumpDebug();
+      } else if (serialCmdBuf.startsWith("ORIENT ")) {
+        int o = serialCmdBuf.substring(7).toInt();
+        if (o >= 0 && o <= 3) {
+          gConfig.gyroAuto = false;
+          applyOrientation((Orientation)o);
+          Serial.printf("[CMD] ORIENT=%d\n", o);
+        }
+      } else if (serialCmdBuf.startsWith("NAV ")) {
+        String dst = serialCmdBuf.substring(4);
+        dst.trim();
+        quickSettingsClose();
+        if (screensaverIsActive() && dst != "SCREENSAVER") screensaverWake();
+        if (dst == "HOME") gScreen = AppScreen::HOME;
+        else if (dst == "TERMINAL") gScreen = AppScreen::TERMINAL_LIST;
+        else if (dst == "TAILSCALE") gScreen = AppScreen::TAILSCALE;
+        else if (dst == "WIFI") gScreen = AppScreen::WIFI;
+        else if (dst == "BLE") gScreen = AppScreen::BLUETOOTH;
+        else if (dst == "SD_APPS") { sdLauncherRefreshList(); gScreen = AppScreen::SD_APPS; }
+        else if (dst == "SETTINGS") gScreen = AppScreen::SETTINGS;
+        else if (dst == "PEPE") { pepeChatEnsureConnected(); gScreen = AppScreen::PEPE_CHAT; }
+        else if (dst == "NOTES") { notesRefreshList(); gScreen = AppScreen::NOTES_LIST; }
+        else if (dst == "BUS") { gScreen = AppScreen::BUS_ARRIVAL; busOnEnter(); }
+        else if (dst == "SUDOKU") { gScreen = AppScreen::SUDOKU; sudokuOnEnter(); }
+        else if (dst == "OTA") { otaUpdateRefreshList(); gScreen = AppScreen::OTA_UPDATE; }
+        else if (dst == "VOICE") gScreen = AppScreen::VOICE_NOTE;
+        else if (dst == "SCREENSAVER") screensaverEnter();
+        else if (dst == "QUICK") { gScreen = AppScreen::HOME; quickSettingsOpen(); }
+        gScreenDirty = true;
+        Serial.printf("[CMD] NAV=%s\n", dst.c_str());
+      } else if (serialCmdBuf == "FB_DUMP") {
+        if (gScreenDirty) {
+          gScreenDirty = false;
+          renderCurrentScreen();
+        }
+        while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+        const uint8_t* fb = gDisplay.getFrameBuffer();
+        const size_t total = HalDisplay::BUFFER_SIZE;
+        Serial.printf("FB_BEGIN %d %d %u\n",
+                      (int)gRenderer.getOrientation(),
+                      gConfig.darkMode ? 1 : 0,
+                      (unsigned)total);
+        char b64[136];
+        for (size_t off = 0; off < total; off += 90) {
+          size_t chunk = total - off;
+          if (chunk > 90) chunk = 90;
+          size_t olen = 0;
+          mbedtls_base64_encode((unsigned char*)b64, sizeof(b64), &olen, fb + off, chunk);
+          b64[olen] = '\0';
+          Serial.println(b64);
+          if ((off % 1800) == 0) delay(1);
+        }
+        Serial.println("FB_END");
+        Serial.flush();
       } else if (serialCmdBuf.startsWith("SD_PUT ")) {
         // Binary upload over USB serial: "SD_PUT /prodigy/fonts/hangul_16.bin <size>"
         String rest = serialCmdBuf.substring(7);
@@ -805,6 +905,9 @@ void setup() {
 }
 
 void loop() {
+  // Drain completed voice results BEFORE polling physical buttons so a quick next press
+  // never clobbers pendingPasteToChat / pendingChatError from the just-finished attempt!
+  voiceNoteLoop();
   pollSerialCommands();
   pollPhysicalButtons();
 
@@ -821,7 +924,6 @@ void loop() {
   pepeChatLoop();
   busLoop();
   otaUpdateLoop();
-  voiceNoteLoop();
 
   bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning() || voiceNoteIsBusy();
   if (screensaverLoop(gGpio, blockAutoSleep)) {

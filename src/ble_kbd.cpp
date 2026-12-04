@@ -1,6 +1,7 @@
 #include "ble_kbd.h"
 #include "ui_core.h"
 #include "ota_update.h"
+#include "voice_note.h"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
@@ -403,7 +404,8 @@ void bleKbdLoop() {
     return;
   }
 
-  if (!bleConnected && !bleConnecting && !isScanning && !connectTaskHandle && !otaServerIsRunning()) {
+  if (!bleConnected && !bleConnecting && !isScanning && !connectTaskHandle &&
+      !otaServerIsRunning() && !voiceNoteIsBusy()) {
     if (millis() - lastReconnectMs >= reconnectDelayMs) {
       xSemaphoreTake(bleMutex, portMAX_DELAY);
       int cnt = nvsKbCountLocked();

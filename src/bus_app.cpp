@@ -104,6 +104,7 @@ static bool httpGetJson(const std::string& url, std::string& outBody) {
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
   if (!cli) return false;
+  esp_http_client_set_header(cli, "Connection", "close");
 
   esp_err_t err = esp_http_client_open(cli, 0);
   if (err != ESP_OK) {
@@ -112,10 +113,15 @@ static bool httpGetJson(const std::string& url, std::string& outBody) {
     return false;
   }
 
-  esp_http_client_fetch_headers(cli);
-  int status = esp_http_client_get_status_code(cli);
+  unsigned long t0 = millis();
+  int hdrLen = -1;
+  while ((hdrLen = esp_http_client_fetch_headers(cli)) == -ESP_ERR_HTTP_EAGAIN &&
+         (millis() - t0 < 12000)) {
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+  int status = (hdrLen >= 0) ? esp_http_client_get_status_code(cli) : -1;
   if (status < 200 || status >= 300) {
-    Serial.printf("[BUS] HTTP status=%d\n", status);
+    Serial.printf("[BUS] HTTP status=%d hdrLen=%d\n", status, hdrLen);
     esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
     return false;
@@ -123,10 +129,17 @@ static bool httpGetJson(const std::string& url, std::string& outBody) {
 
   outBody.reserve(8192);
   char buf[1024];
+  unsigned long lastRx = millis();
   while (outBody.size() < 98304) {
     int n = esp_http_client_read(cli, buf, sizeof(buf));
-    if (n <= 0) break;
-    outBody.append(buf, (size_t)n);
+    if (n > 0) {
+      outBody.append(buf, (size_t)n);
+      lastRx = millis();
+    } else if (n == -ESP_ERR_HTTP_EAGAIN && (millis() - lastRx < 10000)) {
+      vTaskDelay(pdMS_TO_TICKS(15));
+    } else {
+      break;
+    }
   }
   esp_http_client_close(cli);
   esp_http_client_cleanup(cli);

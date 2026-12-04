@@ -191,7 +191,7 @@ static void showToast(const std::string& msg) {
   pepeForceImmediateUi = true;
 }
 
-static int pepeTcpConnect(const std::string& host, uint16_t port, int timeoutSec, bool* cancelFlag) {
+static int pepeTcpConnect(const std::string& host, uint16_t port, int timeoutSec, bool checkSseCancel) {
   std::string resolvedHost = host;
   std::string wgIf;
   uint32_t localVpnIp = 0;
@@ -246,7 +246,7 @@ static int pepeTcpConnect(const std::string& host, uint16_t port, int timeoutSec
     int waited = 0;
     bool ok = false;
     while (waited < timeoutSec * 1000) {
-      if (cancelFlag && *cancelFlag) break;
+      if (checkSseCancel && (!pepeEnabled || pepeReconnectReq)) break;
       fd_set wfds;
       FD_ZERO(&wfds);
       FD_SET(sock, &wfds);
@@ -383,9 +383,11 @@ static void handleSseJsonEvent(const std::string& jsonStr) {
         curRoomAgent = rooms[0].agent;
         needOpenFirst = true;
       }
+      size_t roomCntLog = rooms.size();
+      std::string curRoomLog = curRoomId;
       xSemaphoreGive(pepeMutex);
       Serial.printf("[PEPE] Received %u rooms (curRoom='%s')\n",
-                    (unsigned)rooms.size(), curRoomId.c_str());
+                    (unsigned)roomCntLog, curRoomLog.c_str());
       if (needOpenFirst) {
         pepeReconnectReq = true;
       }
@@ -441,9 +443,12 @@ static void handleSseJsonEvent(const std::string& jsonStr) {
         connStatus = "Connected";
         chatScrollLines = 0;
       }
+      std::string titleLog = curRoomTitle;
+      size_t msgCntLog = messages.size();
+      bool streamLog = curStreaming;
       xSemaphoreGive(pepeMutex);
       Serial.printf("[PEPE] Snap loaded: room='%s' msgs=%u streaming=%d\n",
-                    curRoomTitle.c_str(), (unsigned)messages.size(), curStreaming ? 1 : 0);
+                    titleLog.c_str(), (unsigned)msgCntLog, streamLog ? 1 : 0);
       pepeUiDirty = true;
       pepeForceImmediateUi = true;
     }
@@ -586,8 +591,7 @@ static void pepeSseTask(void*) {
     xSemaphoreGive(pepeMutex);
 
     setConnStatus("Connecting...", true);
-    bool cancelFlag = false;
-    int sock = pepeTcpConnect(pu.host, pu.port, 10, &cancelFlag);
+    int sock = pepeTcpConnect(pu.host, pu.port, 10, true);
     if (sock < 0) {
       pepeConnected = false;
       setConnStatus("Connect failed (retry...)", true);
@@ -770,7 +774,7 @@ static void executePepeCmd(const PepeCmd& cmd) {
   std::string body(bodyStr);
   free(bodyStr);
 
-  int sock = pepeTcpConnect(pu.host, pu.port, 10, nullptr);
+  int sock = pepeTcpConnect(pu.host, pu.port, 10, false);
   if (sock < 0) {
     showToast("Send failed (connect)");
     return;
@@ -935,7 +939,12 @@ void pepeChatAppendDraft(const std::string& text) {
     draftText.push_back(' ');
   }
   draftText += text;
-  if (draftText.size() > 480) draftText.resize(480);
+  if (draftText.size() > 480) {
+    size_t cut = 480;
+    // Walk back UTF-8 continuation bytes so Korean 3-byte chars are never split mid-sequence
+    while (cut > 0 && (((unsigned char)draftText[cut]) & 0xC0) == 0x80) cut--;
+    draftText.resize(cut);
+  }
   xSemaphoreGive(pepeMutex);
   chatScrollLines = 0;
   gScreenDirty = true;
@@ -1032,7 +1041,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
 
   // Snapshot state under mutex
-  std::string titleSnap, agentSnap, statusSnap, toolSnap, planSnap, toastSnap, draftSnap;
+  std::string roomIdSnap, titleSnap, agentSnap, statusSnap, toolSnap, planSnap, toastSnap, draftSnap;
   bool streamingSnap = false, truncSnap = false;
   int queuedSnap = 0;
   PepeApproval apprSnap;
@@ -1040,6 +1049,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
   int roomCountSnap = 0;
 
   xSemaphoreTake(pepeMutex, portMAX_DELAY);
+  roomIdSnap = curRoomId;
   titleSnap = curRoomTitle.empty() ? "PePe AI Chat" : curRoomTitle;
   agentSnap = curRoomAgent;
   statusSnap = connStatus;
@@ -1101,7 +1111,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
     if (!pepeConnected) {
       note = "Status: " + statusSnap;
       if (roomCountSnap == 0) note += " | Check Tailscale & URL";
-    } else if (curRoomId.empty()) {
+    } else if (roomIdSnap.empty()) {
       note = "Tap Rooms to pick a conversation.";
     } else {
       note = "(No messages in this room yet. Tap Send or type on BLE KB)";

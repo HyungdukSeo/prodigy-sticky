@@ -12,9 +12,9 @@ bool voiceNoteIsRecording();
 bool voiceNoteIsBusy();
 
 // Triggered by AI Button hold (pushToTalk=true) or UI Start button (pushToTalk=false)
-void voiceNoteStartRecording(bool pushToTalk);
+bool voiceNoteStartRecording(bool pushToTalk);
 // Inline compact popup mode for PePe AI Chat (stays on chat screen, pastes STT into chat draft)
-void voiceNoteStartInlineForChat(bool pushToTalk);
+bool voiceNoteStartInlineForChat(bool pushToTalk);
 bool voiceNoteOverlayActive();
 void drawVoiceNoteOverlay(GfxRenderer& r);
 bool handleVoiceNoteOverlayTap(GfxRenderer& r, int x, int y);

@@ -21,6 +21,7 @@
 #include <mbedtls/ssl.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 
@@ -47,14 +48,32 @@ enum class VoiceState : uint8_t {
   ERROR
 };
 
+enum class VoiceJob : uint8_t {
+  NONE = 0,
+  RECORD_AND_STT,
+  RETRY_STT
+};
+
+struct SttConfigSnap {
+  std::string prov;
+  std::string key;
+  std::string url;
+  std::string model;
+};
+
 static SemaphoreHandle_t voiceMutex = nullptr;
+static SemaphoreHandle_t voiceWakeSem = nullptr;
+static TaskHandle_t voiceWorkerHandle = nullptr;
+
 static volatile VoiceState vState = VoiceState::IDLE;
+static volatile bool workerBusy = false;
 static volatile bool stopRecRequested = false;
 static volatile bool cancelRecRequested = false;
-static volatile bool recTaskRunning = false;
-static volatile bool sttTaskRunning = false;
 static volatile bool pushToTalkActive = false;
 static volatile bool inlineChatMode = false;
+
+static VoiceJob pendingJob = VoiceJob::NONE;
+static SttConfigSnap jobCfg;
 
 static uint8_t* wavBuf = nullptr;   // PSRAM buffer: [0..43]=WAV header, [44..]=16kHz 16-bit mono PCM
 static volatile size_t wavPcmBytes = 0;
@@ -69,6 +88,19 @@ static std::string vSavedFilename;
 static bool pendingSaveToNotes = false;
 static bool pendingPasteToChat = false;
 static bool pendingChatError = false;
+
+static void setVoiceErrorLocked(const std::string& msg) {
+  vState = VoiceState::ERROR;
+  vStatus = msg;
+  if (inlineChatMode) pendingChatError = true;
+}
+
+static void snapshotSttConfigLocked() {
+  jobCfg.prov = gConfig.sttProvider[0] ? gConfig.sttProvider : "groq";
+  jobCfg.key = gConfig.sttApiKey;
+  jobCfg.url = gConfig.sttUrl;
+  jobCfg.model = gConfig.sttModel;
+}
 
 // ===========================================================================
 // Crisp Piezo Buzzer Feedback (GPIO 48)
@@ -133,14 +165,10 @@ static void writeWavHeader(uint8_t* dst, uint32_t pcmBytes) {
 }
 
 // ===========================================================================
-// PDM Microphone Capture Task (PSRAM stack + PSRAM WAV buffer)
+// PDM Microphone Capture Helper (runs inside persistent voice_worker task)
 // ===========================================================================
 
-static void startSttWorker();
-
-static void voiceRecTask(void*) {
-  recTaskRunning = true;
-
+static bool runPdmCapture() {
   // Power ON PDM microphone rail (GPIO 38)
   gpio_config_t pwrCfg = {};
   pwrCfg.pin_bit_mask = 1ULL << MIC_EN;
@@ -170,25 +198,25 @@ static void voiceRecTask(void*) {
   }
 
   if (err != ESP_OK || !wavBuf) {
-    Serial.printf("[VOICE] PDM init failed err=%d\n", (int)err);
+    Serial.printf("[VOICE] PDM init failed err=%d heap=%u maxBlk=%u\n",
+                  (int)err,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     if (rxChan) {
       if (enabled) i2s_channel_disable(rxChan);
       i2s_del_channel(rxChan);
     }
     gpio_set_level((gpio_num_t)MIC_EN, 0);
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    vState = VoiceState::ERROR;
-    vStatus = "PDM microphone init failed";
+    setVoiceErrorLocked("PDM microphone init failed");
     if (voiceMutex) xSemaphoreGive(voiceMutex);
-    recTaskRunning = false;
     gScreenDirty = true;
-    vTaskDelete(nullptr);
-    return;
+    return false;
   }
 
   // Discard initial 100ms PDM startup click/pop
   int16_t tmp[512];
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 3 && !stopRecRequested && !cancelRecRequested; i++) {
     size_t br = 0;
     i2s_channel_read(rxChan, tmp, sizeof(tmp), &br, 100);
   }
@@ -224,42 +252,107 @@ static void voiceRecTask(void*) {
     liveMicLevel = lvl;
   }
 
-  // Shut down PDM microphone cleanly to save power
+  // Shut down PDM microphone cleanly to free DMA SRAM and save power
   if (enabled) i2s_channel_disable(rxChan);
   i2s_del_channel(rxChan);
   gpio_set_level((gpio_num_t)MIC_EN, 0);
 
   liveMicLevel = 0;
   bool cancelled = cancelRecRequested;
-  recTaskRunning = false;
 
   if (cancelled) {
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
     vState = VoiceState::IDLE;
     vStatus = "Cancelled";
+    inlineChatMode = false;
     if (voiceMutex) xSemaphoreGive(voiceMutex);
     gScreenDirty = true;
-    vTaskDelete(nullptr);
-    return;
+    return false;
   }
 
   // Require at least 0.35s of audio (~11.2 KB)
   if (pcmOff < (VOICE_SAMPLE_RATE * 2 * 35 / 100)) {
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    vState = VoiceState::ERROR;
-    vStatus = "Too short (<0.4s) - Hold AI button while speaking";
-    if (inlineChatMode) pendingChatError = true;
+    setVoiceErrorLocked("Too short (<0.4s) - Hold AI button while speaking");
     if (voiceMutex) xSemaphoreGive(voiceMutex);
     gScreenDirty = true;
-    vTaskDelete(nullptr);
-    return;
+    return false;
   }
 
   writeWavHeader(wavBuf, (uint32_t)pcmOff);
   Serial.printf("[VOICE] Recorded %.2fs (%u bytes WAV)\n",
                 (float)pcmOff / (VOICE_SAMPLE_RATE * 2), (unsigned)(pcmOff + WAV_HEADER_SIZE));
-  startSttWorker();
-  vTaskDelete(nullptr);
+  return true;
+}
+
+// ===========================================================================
+// Robust HTTPS Streaming Helpers (ESP-IDF 5.4 mbedTLS + EAGAIN-safe)
+// ===========================================================================
+
+static bool httpWriteAllReliable(esp_http_client_handle_t cli, const char* data, size_t len, const char* tag) {
+  size_t sent = 0;
+  unsigned long stallStart = millis();
+  while (sent < len) {
+    // Cap at 1024 B (< 1 TCP MSS 1440 B & < 4 KB TLS record) so each esp_http_client_write()
+    // maps to a single transport write, avoiding esp_http_client.c's partial-widx drop bug.
+    size_t chunk = len - sent;
+    if (chunk > 1024) chunk = 1024;
+    int w = esp_http_client_write(cli, data + sent, (int)chunk);
+    if (w > 0) {
+      sent += (size_t)w;
+      stallStart = millis();
+    } else if (w == 0 || w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ ||
+               w == -ESP_ERR_HTTP_EAGAIN) {
+      if (millis() - stallStart > 25000) {
+        Serial.printf("[VOICE] %s write stall timeout at %u/%u (w=%d)\n",
+                      tag, (unsigned)sent, (unsigned)len, w);
+        return false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(15));
+    } else {
+      Serial.printf("[VOICE] %s write error w=%d (0x%x) at %u/%u errno=%d\n",
+                    tag, w, (unsigned)(-w), (unsigned)sent, (unsigned)len, errno);
+      return false;
+    }
+  }
+  return true;
+}
+
+static int httpFetchHeadersReliable(esp_http_client_handle_t cli, unsigned long timeoutMs, const char* tag) {
+  unsigned long t0 = millis();
+  for (;;) {
+    int hdrLen = esp_http_client_fetch_headers(cli);
+    if (hdrLen >= 0) return hdrLen;
+    if (hdrLen == -ESP_ERR_HTTP_EAGAIN && (millis() - t0 < timeoutMs)) {
+      vTaskDelay(pdMS_TO_TICKS(15));
+      continue;
+    }
+    Serial.printf("[VOICE] %s fetch_headers failed (%d) after %lums\n",
+                  tag, hdrLen, (unsigned long)(millis() - t0));
+    return hdrLen;
+  }
+}
+
+static bool httpReadBodyReliable(esp_http_client_handle_t cli, std::string& resp,
+                                 size_t maxBytes, unsigned long timeoutMs, const char* tag) {
+  char rbuf[1024];
+  unsigned long lastRx = millis();
+  while (resp.size() < maxBytes) {
+    int r = esp_http_client_read(cli, rbuf, sizeof(rbuf));
+    if (r > 0) {
+      resp.append(rbuf, (size_t)r);
+      lastRx = millis();
+    } else if (r == 0) {
+      return true;  // Clean EOF
+    } else if (r == -ESP_ERR_HTTP_EAGAIN && (millis() - lastRx < timeoutMs)) {
+      vTaskDelay(pdMS_TO_TICKS(15));
+    } else {
+      Serial.printf("[VOICE] %s body read error r=%d (got %u bytes)\n",
+                    tag, r, (unsigned)resp.size());
+      return !resp.empty();
+    }
+  }
+  return true;
 }
 
 // ===========================================================================
@@ -295,9 +388,10 @@ static bool runWhisperStt(const std::string& url, const std::string& model,
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_POST;
-  cfg.timeout_ms = 35000;
-  cfg.buffer_size = 4096;
-  cfg.buffer_size_tx = 4096;
+  cfg.timeout_ms = 12000;
+  cfg.buffer_size = 2048;
+  cfg.buffer_size_tx = 1024;
+  cfg.keep_alive_enable = false;
   if (url.rfind("https://", 0) == 0) {
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
   }
@@ -310,6 +404,7 @@ static bool runWhisperStt(const std::string& url, const std::string& model,
 
   std::string ct = std::string("multipart/form-data; boundary=") + BOUNDARY;
   esp_http_client_set_header(cli, "Content-Type", ct.c_str());
+  esp_http_client_set_header(cli, "Connection", "close");
   if (!apiKey.empty()) {
     std::string auth = "Bearer " + apiKey;
     esp_http_client_set_header(cli, "Authorization", auth.c_str());
@@ -322,35 +417,9 @@ static bool runWhisperStt(const std::string& url, const std::string& model,
     return false;
   }
 
-  auto writeAll = [&](const char* data, size_t len) -> bool {
-    size_t sent = 0;
-    unsigned long stallStart = millis();
-    while (sent < len) {
-      size_t chunk = len - sent;
-      if (chunk > 2048) chunk = 2048;
-      int w = esp_http_client_write(cli, data + sent, (int)chunk);
-      if (w > 0) {
-        sent += (size_t)w;
-        stallStart = millis();
-      } else if (w == 0 || w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ) {
-        if (millis() - stallStart > 15000) {
-          Serial.printf("[VOICE] Whisper write stall timeout at %u/%u (w=%d)\n",
-                        (unsigned)sent, (unsigned)len, w);
-          return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(15));
-      } else {
-        Serial.printf("[VOICE] Whisper write error w=%d (0x%x) at %u/%u errno=%d\n",
-                      w, (unsigned)(-w), (unsigned)sent, (unsigned)len, errno);
-        return false;
-      }
-    }
-    return true;
-  };
-
-  bool ok = writeAll(partHeader.data(), partHeader.size()) &&
-            writeAll((const char*)wav, wavLen) &&
-            writeAll(partFooter.data(), partFooter.size());
+  bool ok = httpWriteAllReliable(cli, partHeader.data(), partHeader.size(), "Whisper") &&
+            httpWriteAllReliable(cli, (const char*)wav, wavLen, "Whisper") &&
+            httpWriteAllReliable(cli, partFooter.data(), partFooter.size(), "Whisper");
 
   if (!ok) {
     outErr = "Upload stream failed";
@@ -359,15 +428,17 @@ static bool runWhisperStt(const std::string& url, const std::string& model,
     return false;
   }
 
-  esp_http_client_fetch_headers(cli);
+  int hdrLen = httpFetchHeadersReliable(cli, 30000, "Whisper");
+  if (hdrLen < 0) {
+    outErr = "Response timeout (" + std::to_string(hdrLen) + ")";
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    return false;
+  }
   int status = esp_http_client_get_status_code(cli);
 
   std::string resp;
-  char rbuf[1024];
-  int r;
-  while ((r = esp_http_client_read(cli, rbuf, sizeof(rbuf))) > 0 && resp.size() < 32768) {
-    resp.append(rbuf, (size_t)r);
-  }
+  httpReadBodyReliable(cli, resp, 32768, 25000, "Whisper");
   esp_http_client_close(cli);
   esp_http_client_cleanup(cli);
 
@@ -421,9 +492,10 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_POST;
-  cfg.timeout_ms = 40000;
-  cfg.buffer_size = 4096;
-  cfg.buffer_size_tx = 4096;
+  cfg.timeout_ms = 12000;
+  cfg.buffer_size = 2048;
+  cfg.buffer_size_tx = 1024;
+  cfg.keep_alive_enable = false;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
@@ -432,6 +504,7 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
     return false;
   }
   esp_http_client_set_header(cli, "Content-Type", "application/json");
+  esp_http_client_set_header(cli, "Connection", "close");
 
   esp_err_t err = esp_http_client_open(cli, (int)totalLen);
   if (err != ESP_OK) {
@@ -440,33 +513,7 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
     return false;
   }
 
-  auto writeAll = [&](const char* data, size_t len) -> bool {
-    size_t sent = 0;
-    unsigned long stallStart = millis();
-    while (sent < len) {
-      size_t chunk = len - sent;
-      if (chunk > 2048) chunk = 2048;
-      int w = esp_http_client_write(cli, data + sent, (int)chunk);
-      if (w > 0) {
-        sent += (size_t)w;
-        stallStart = millis();
-      } else if (w == 0 || w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ) {
-        if (millis() - stallStart > 15000) {
-          Serial.printf("[VOICE] Gemini write stall timeout at %u/%u (w=%d)\n",
-                        (unsigned)sent, (unsigned)len, w);
-          return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(15));
-      } else {
-        Serial.printf("[VOICE] Gemini write error w=%d (0x%x) at %u/%u errno=%d\n",
-                      w, (unsigned)(-w), (unsigned)sent, (unsigned)len, errno);
-        return false;
-      }
-    }
-    return true;
-  };
-
-  bool ok = writeAll(prefix.data(), prefix.size());
+  bool ok = httpWriteAllReliable(cli, prefix.data(), prefix.size(), "Gemini");
 
   // Stream base64 in 3072-byte raw blocks (multiples of 3!) -> 4096-byte base64 blocks
   uint8_t b64Chunk[4100];
@@ -476,10 +523,10 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
     if (chunk > 3072) chunk = 3072;
     size_t outLen = 0;
     mbedtls_base64_encode(b64Chunk, sizeof(b64Chunk), &outLen, wav + off, chunk);
-    ok = writeAll((const char*)b64Chunk, outLen);
+    ok = httpWriteAllReliable(cli, (const char*)b64Chunk, outLen, "Gemini");
     off += chunk;
   }
-  if (ok) ok = writeAll(suffix.data(), suffix.size());
+  if (ok) ok = httpWriteAllReliable(cli, suffix.data(), suffix.size(), "Gemini");
 
   if (!ok) {
     outErr = "Gemini upload stream failed";
@@ -488,15 +535,17 @@ static bool runGeminiStt(const std::string& model, const std::string& apiKey,
     return false;
   }
 
-  esp_http_client_fetch_headers(cli);
+  int hdrLen = httpFetchHeadersReliable(cli, 35000, "Gemini");
+  if (hdrLen < 0) {
+    outErr = "Gemini response timeout (" + std::to_string(hdrLen) + ")";
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    return false;
+  }
   int status = esp_http_client_get_status_code(cli);
 
   std::string resp;
-  char rbuf[1024];
-  int r;
-  while ((r = esp_http_client_read(cli, rbuf, sizeof(rbuf))) > 0 && resp.size() < 32768) {
-    resp.append(rbuf, (size_t)r);
-  }
+  httpReadBodyReliable(cli, resp, 32768, 25000, "Gemini");
   esp_http_client_close(cli);
   esp_http_client_cleanup(cli);
 
@@ -543,14 +592,28 @@ static void trimSpaces(std::string& s) {
   }
 }
 
-static void voiceSttTask(void*) {
-  sttTaskRunning = true;
+static void runSttJob(const SttConfigSnap& cfgSnap) {
+  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+  vState = VoiceState::TRANSCRIBING;
+  char msg[80];
+  snprintf(msg, sizeof(msg), "Transcribing (%.1fs) via %s...",
+           (float)wavPcmBytes / (VOICE_SAMPLE_RATE * 2),
+           voiceSttProviderLabel(cfgSnap.prov.c_str()));
+  vStatus = msg;
+  if (voiceMutex) xSemaphoreGive(voiceMutex);
+  gScreenDirty = true;
 
-  std::string prov = gConfig.sttProvider[0] ? gConfig.sttProvider : "groq";
-  std::string key = gConfig.sttApiKey;
-  std::string customUrl = gConfig.sttUrl;
-  std::string model = gConfig.sttModel;
+  std::string prov = cfgSnap.prov;
+  std::string key = cfgSnap.key;
+  std::string customUrl = cfgSnap.url;
+  std::string model = cfgSnap.model;
   size_t wavLen = wavPcmBytes + WAV_HEADER_SIZE;
+
+  Serial.printf("[VOICE] STT start: prov=%s wav=%uB heap=%u maxBlk=%u psram=%u\n",
+                prov.c_str(), (unsigned)wavLen,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
   std::string text;
   std::string errMsg;
@@ -578,25 +641,44 @@ static void voiceSttTask(void*) {
       }
     }
 
-    if (prov == "gemini") {
-      if (model.empty()) model = "gemini-2.5-flash";
-      ok = runGeminiStt(model, key, wavBuf, wavLen, text, errMsg);
-    } else if (prov == "openai") {
-      if (model.empty()) model = "gpt-4o-mini-transcribe";
-      ok = runWhisperStt("https://api.openai.com/v1/audio/transcriptions",
-                         model, key, wavBuf, wavLen, text, errMsg);
-    } else if (prov == "custom") {
-      if (model.empty()) model = "whisper-1";
-      ok = runWhisperStt(customUrl, model, key, wavBuf, wavLen, text, errMsg);
-    } else {
-      // Default: Groq Whisper Large v3 Turbo (free tier, fast, great Korean+English)
-      if (model.empty()) model = "whisper-large-v3-turbo";
-      ok = runWhisperStt("https://api.groq.com/openai/v1/audio/transcriptions",
-                         model, key, wavBuf, wavLen, text, errMsg);
+    auto attemptOnce = [&]() -> bool {
+      text.clear();
+      errMsg.clear();
+      if (prov == "gemini") {
+        std::string m = model.empty() ? "gemini-2.5-flash" : model;
+        return runGeminiStt(m, key, wavBuf, wavLen, text, errMsg);
+      } else if (prov == "openai") {
+        std::string m = model.empty() ? "gpt-4o-mini-transcribe" : model;
+        return runWhisperStt("https://api.openai.com/v1/audio/transcriptions",
+                             m, key, wavBuf, wavLen, text, errMsg);
+      } else if (prov == "custom") {
+        std::string m = model.empty() ? "whisper-1" : model;
+        return runWhisperStt(customUrl, m, key, wavBuf, wavLen, text, errMsg);
+      } else {
+        // Default: Groq Whisper Large v3 Turbo (free tier, fast, great Korean+English)
+        std::string m = model.empty() ? "whisper-large-v3-turbo" : model;
+        return runWhisperStt("https://api.groq.com/openai/v1/audio/transcriptions",
+                             m, key, wavBuf, wavLen, text, errMsg);
+      }
+    };
+
+    ok = attemptOnce();
+    // Retry once cleanly on transient network/TLS glitches (never on HTTP 4xx auth/quota errors)
+    if (!ok && errMsg.rfind("HTTP 4", 0) != 0 && errMsg.rfind("Gemini HTTP 4", 0) != 0 &&
+        wifiMgrIsConnected()) {
+      Serial.printf("[VOICE] Transient STT error ('%s'), retrying once...\n", errMsg.c_str());
+      vTaskDelay(pdMS_TO_TICKS(350));
+      ok = attemptOnce();
     }
   }
 
   trimSpaces(text);
+
+  Serial.printf("[VOICE] STT done: ok=%d len=%u err='%s' heap=%u maxBlk=%u psram=%u\n",
+                ok ? 1 : 0, (unsigned)text.size(), errMsg.c_str(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
   if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
   if (ok && !text.empty()) {
@@ -610,39 +692,36 @@ static void voiceSttTask(void*) {
       pendingSaveToNotes = true;
     }
   } else {
-    vState = VoiceState::ERROR;
-    vStatus = errMsg.empty() ? "No speech detected" : errMsg;
-    if (inlineChatMode) pendingChatError = true;
+    setVoiceErrorLocked(errMsg.empty() ? "No speech detected" : errMsg);
   }
   if (voiceMutex) xSemaphoreGive(voiceMutex);
-
-  sttTaskRunning = false;
   gScreenDirty = true;
-  vTaskDelete(nullptr);
 }
 
-static void startSttWorker() {
-  if (sttTaskRunning) return;
-  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-  vState = VoiceState::TRANSCRIBING;
-  char msg[80];
-  snprintf(msg, sizeof(msg), "Transcribing (%.1fs) via %s...",
-           (float)wavPcmBytes / (VOICE_SAMPLE_RATE * 2),
-           voiceSttProviderLabel(gConfig.sttProvider));
-  vStatus = msg;
-  if (voiceMutex) xSemaphoreGive(voiceMutex);
-  gScreenDirty = true;
+// Persistent worker task (never exits -> zero FreeRTOS TCB/stack leak!)
+static void voiceWorkerTask(void*) {
+  for (;;) {
+    xSemaphoreTake(voiceWakeSem, portMAX_DELAY);
 
-  // Run HTTPS STT on PSRAM stack so internal SRAM stays healthy with Tailscale!
-  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-      voiceSttTask, "voice_stt", 24576, nullptr, 1, nullptr, 0,
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (ok != pdPASS) {
+    VoiceJob job = VoiceJob::NONE;
+    SttConfigSnap cfgSnap;
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    vState = VoiceState::ERROR;
-    vStatus = "Failed to start STT worker task";
+    job = pendingJob;
+    pendingJob = VoiceJob::NONE;
+    cfgSnap = jobCfg;
     if (voiceMutex) xSemaphoreGive(voiceMutex);
-    gScreenDirty = true;
+
+    if (job == VoiceJob::RECORD_AND_STT) {
+      if (runPdmCapture()) {
+        runSttJob(cfgSnap);
+      }
+    } else if (job == VoiceJob::RETRY_STT) {
+      runSttJob(cfgSnap);
+    }
+
+    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+    workerBusy = false;
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
   }
 }
 
@@ -652,36 +731,70 @@ static void startSttWorker() {
 
 void voiceNoteBegin() {
   if (!voiceMutex) voiceMutex = xSemaphoreCreateMutex();
+  if (!voiceWakeSem) voiceWakeSem = xSemaphoreCreateBinary();
   pinMode(MIC_EN, OUTPUT);
   digitalWrite(MIC_EN, LOW);
+
+  if (!voiceWorkerHandle) {
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        voiceWorkerTask, "voice_worker", 24576, nullptr, 3, &voiceWorkerHandle, 0,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+      Serial.println("[VOICE] WARN: PSRAM worker alloc failed, falling back to internal RAM");
+      xTaskCreatePinnedToCore(voiceWorkerTask, "voice_worker", 12288, nullptr, 3, &voiceWorkerHandle, 0);
+    }
+  }
 }
 
 bool voiceNoteIsRecording() {
-  return vState == VoiceState::RECORDING || recTaskRunning;
+  return vState == VoiceState::RECORDING;
 }
 
 bool voiceNoteIsBusy() {
-  return recTaskRunning || sttTaskRunning;
+  return workerBusy || vState == VoiceState::RECORDING || vState == VoiceState::TRANSCRIBING;
 }
 
-static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
-  if (recTaskRunning || sttTaskRunning) return;
+static bool startRecordingInternal(bool pushToTalk, bool inlineForChat) {
+  if (!voiceWorkerHandle) voiceNoteBegin();
+
+  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+  bool busy = workerBusy || vState == VoiceState::RECORDING || vState == VoiceState::TRANSCRIBING ||
+              pendingPasteToChat || pendingChatError;
+  if (busy) {
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
+    if (inlineForChat) pepeChatShowToast("Voice busy (transcribing)...");
+    return false;
+  }
 
   if (!wavBuf) {
     wavBuf = (uint8_t*)heap_caps_malloc(VOICE_BUF_TOTAL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!wavBuf) {
       if (inlineForChat) {
+        if (voiceMutex) xSemaphoreGive(voiceMutex);
         pepeChatShowToast("PSRAM audio buffer error");
-        return;
+        return false;
       }
-      if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-      vState = VoiceState::ERROR;
-      vStatus = "PSRAM audio buffer alloc failed";
+      inlineChatMode = false;
+      setVoiceErrorLocked("PSRAM audio buffer alloc failed");
       if (voiceMutex) xSemaphoreGive(voiceMutex);
       gScreen = AppScreen::VOICE_NOTE;
       gScreenDirty = true;
-      return;
+      return false;
     }
+  }
+
+  if (!voiceWorkerHandle) {
+    if (inlineForChat) {
+      if (voiceMutex) xSemaphoreGive(voiceMutex);
+      pepeChatShowToast("Voice worker unavailable");
+      return false;
+    }
+    inlineChatMode = false;
+    setVoiceErrorLocked("Voice worker task unavailable");
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
+    gScreen = AppScreen::VOICE_NOTE;
+    gScreenDirty = true;
+    return false;
   }
 
   inlineChatMode = inlineForChat;
@@ -689,7 +802,8 @@ static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
     prevScreen = (gScreen == AppScreen::SCREENSAVER) ? AppScreen::HOME : gScreen;
   }
 
-  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+  snapshotSttConfigLocked();
+  workerBusy = true;
   vState = VoiceState::RECORDING;
   vTranscript.clear();
   vSavedFilename.clear();
@@ -700,8 +814,6 @@ static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
                 ? "Listening (KR/EN)... Release AI button"
                 : (pushToTalk ? "Listening... Release AI button to save"
                               : "Listening... Tap 'Stop' when finished");
-  if (voiceMutex) xSemaphoreGive(voiceMutex);
-
   stopRecRequested = false;
   cancelRecRequested = false;
   pushToTalkActive = pushToTalk;
@@ -709,6 +821,8 @@ static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
   liveMicLevel = 0;
   recStartMs = millis();
   lastRecUiMs = recStartMs;
+  pendingJob = VoiceJob::RECORD_AND_STT;
+  if (voiceMutex) xSemaphoreGive(voiceMutex);
 
   if (!inlineForChat) {
     gScreen = AppScreen::VOICE_NOTE;
@@ -716,26 +830,16 @@ static void startRecordingInternal(bool pushToTalk, bool inlineForChat) {
   gScreenDirty = true;
 
   voiceBeep(2200, 45);
-
-  BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
-      voiceRecTask, "voice_rec", 8192, nullptr, 2, nullptr, 0,
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (ok != pdPASS) {
-    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    vState = VoiceState::ERROR;
-    vStatus = "Failed to start mic task";
-    if (inlineChatMode) pendingChatError = true;
-    if (voiceMutex) xSemaphoreGive(voiceMutex);
-    gScreenDirty = true;
-  }
+  xSemaphoreGive(voiceWakeSem);
+  return true;
 }
 
-void voiceNoteStartRecording(bool pushToTalk) {
-  startRecordingInternal(pushToTalk, false);
+bool voiceNoteStartRecording(bool pushToTalk) {
+  return startRecordingInternal(pushToTalk, false);
 }
 
-void voiceNoteStartInlineForChat(bool pushToTalk) {
-  startRecordingInternal(pushToTalk, true);
+bool voiceNoteStartInlineForChat(bool pushToTalk) {
+  return startRecordingInternal(pushToTalk, true);
 }
 
 bool voiceNoteOverlayActive() {
@@ -743,7 +847,7 @@ bool voiceNoteOverlayActive() {
 }
 
 void voiceNoteStopAndTranscribe() {
-  if (recTaskRunning && !stopRecRequested) {
+  if (vState == VoiceState::RECORDING && !stopRecRequested) {
     stopRecRequested = true;
     pushToTalkActive = false;
     voiceBeep(1500, 45);
@@ -751,22 +855,38 @@ void voiceNoteStopAndTranscribe() {
 }
 
 void voiceNoteCancel() {
-  if (recTaskRunning) {
+  if (vState == VoiceState::RECORDING) {
     cancelRecRequested = true;
     pushToTalkActive = false;
-  } else if (!sttTaskRunning) {
+  } else if (!workerBusy) {
+    inlineChatMode = false;
     gScreen = prevScreen;
     gScreenDirty = true;
   }
 }
 
 void voiceNoteRetryTranscribe() {
-  if (recTaskRunning || sttTaskRunning) return;
+  if (!voiceWorkerHandle) voiceNoteBegin();
+  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
+  if (workerBusy || !voiceWorkerHandle) {
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
+    return;
+  }
   if (!wavBuf || wavPcmBytes < 1000) {
+    if (voiceMutex) xSemaphoreGive(voiceMutex);
     voiceNoteStartRecording(false);
     return;
   }
-  startSttWorker();
+  snapshotSttConfigLocked();
+  workerBusy = true;
+  vState = VoiceState::TRANSCRIBING;
+  pendingSaveToNotes = false;
+  pendingPasteToChat = false;
+  pendingChatError = false;
+  pendingJob = VoiceJob::RETRY_STT;
+  if (voiceMutex) xSemaphoreGive(voiceMutex);
+  gScreenDirty = true;
+  xSemaphoreGive(voiceWakeSem);
 }
 
 void voiceNoteLoop() {
@@ -779,18 +899,33 @@ void voiceNoteLoop() {
     }
   }
 
-  // Inline PePe Chat mode: paste transcribed Korean/English directly into chat draft box!
+  bool doPaste = false, doChatErr = false, doSave = false;
+  std::string txtSnap, errSnap;
+
+  if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
   if (pendingPasteToChat) {
-    std::string txt;
-    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
     pendingPasteToChat = false;
-    txt = vTranscript;
+    txtSnap = vTranscript;
     inlineChatMode = false;
     vState = VoiceState::IDLE;
-    if (voiceMutex) xSemaphoreGive(voiceMutex);
+    doPaste = true;
+  } else if (pendingChatError) {
+    pendingChatError = false;
+    errSnap = vStatus;
+    inlineChatMode = false;
+    vState = VoiceState::IDLE;
+    doChatErr = true;
+  } else if (pendingSaveToNotes && !gRenderer.isRefreshing()) {
+    pendingSaveToNotes = false;
+    txtSnap = vTranscript;
+    doSave = true;
+  }
+  if (voiceMutex) xSemaphoreGive(voiceMutex);
 
-    if (!txt.empty()) {
-      pepeChatAppendDraft(txt);
+  // Inline PePe Chat mode: paste transcribed Korean/English directly into chat draft box!
+  if (doPaste) {
+    if (!txtSnap.empty()) {
+      pepeChatAppendDraft(txtSnap);
       voiceBeep(2400, 35);
       delay(35);
       voiceBeep(2800, 45);
@@ -800,60 +935,45 @@ void voiceNoteLoop() {
   }
 
   // Inline PePe Chat mode error: dismiss popup & show clean toast on chat screen
-  if (pendingChatError) {
-    std::string err;
-    if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    pendingChatError = false;
-    err = vStatus;
-    inlineChatMode = false;
-    vState = VoiceState::IDLE;
-    if (voiceMutex) xSemaphoreGive(voiceMutex);
-    pepeChatShowToast(err);
+  if (doChatErr) {
+    pepeChatShowToast(errSnap);
     gScreenDirty = true;
     return;
   }
 
   // Save completed transcript to microSD /prodigy/notes/ on main task (100% SPI-safe!)
-  if (pendingSaveToNotes && !gRenderer.isRefreshing()) {
-    std::string txt;
+  if (doSave && !txtSnap.empty()) {
+    char fname[48];
+    char hdr[48];
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+      struct tm t;
+      localtime_r(&now, &t);
+      snprintf(fname, sizeof(fname), "voice_%04d%02d%02d_%02d%02d%02d.txt",
+               t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+               t.tm_hour, t.tm_min, t.tm_sec);
+      snprintf(hdr, sizeof(hdr), "[Voice %02d:%02d] ", t.tm_hour, t.tm_min);
+    } else {
+      snprintf(fname, sizeof(fname), "voice_%lu.txt", (unsigned long)(millis() / 1000));
+      snprintf(hdr, sizeof(hdr), "[Voice] ");
+    }
+
+    std::string content = std::string(hdr) + txtSnap + "\n";
+    bool saved = notesCreateAndSave(fname, content);
+
     if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-    pendingSaveToNotes = false;
-    txt = vTranscript;
+    if (saved) {
+      vSavedFilename = fname;
+      vStatus = std::string("Saved to Notes: ") + fname;
+    } else {
+      vStatus = "Transcribed (SD save failed!)";
+    }
     if (voiceMutex) xSemaphoreGive(voiceMutex);
 
-    if (!txt.empty()) {
-      char fname[48];
-      char hdr[48];
-      time_t now = time(nullptr);
-      if (now > 1700000000) {
-        struct tm t;
-        localtime_r(&now, &t);
-        snprintf(fname, sizeof(fname), "voice_%04d%02d%02d_%02d%02d%02d.txt",
-                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
-                 t.tm_hour, t.tm_min, t.tm_sec);
-        snprintf(hdr, sizeof(hdr), "[Voice %02d:%02d] ", t.tm_hour, t.tm_min);
-      } else {
-        snprintf(fname, sizeof(fname), "voice_%lu.txt", (unsigned long)(millis() / 1000));
-        snprintf(hdr, sizeof(hdr), "[Voice] ");
-      }
-
-      std::string content = std::string(hdr) + txt + "\n";
-      bool saved = notesCreateAndSave(fname, content);
-
-      if (voiceMutex) xSemaphoreTake(voiceMutex, portMAX_DELAY);
-      if (saved) {
-        vSavedFilename = fname;
-        vStatus = std::string("Saved to Notes: ") + fname;
-      } else {
-        vStatus = "Transcribed (SD save failed!)";
-      }
-      if (voiceMutex) xSemaphoreGive(voiceMutex);
-
-      voiceBeep(2400, 35);
-      delay(40);
-      voiceBeep(2800, 45);
-      gScreenDirty = true;
-    }
+    voiceBeep(2400, 35);
+    delay(40);
+    voiceBeep(2800, 45);
+    gScreenDirty = true;
   }
 }
 
