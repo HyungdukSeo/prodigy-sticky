@@ -43,7 +43,9 @@ enum class BusReqKind : uint8_t {
   BUS_ARRIVALS = 0,
   SUBWAY_SEARCH = 1,
   SUBWAY_PROBE_DIRS = 2,
-  SUBWAY_ARRIVALS = 3
+  SUBWAY_ARRIVALS = 3,
+  BG_CACHE_BUS = 4,
+  BG_CACHE_SUBWAY = 5
 };
 
 struct BusReq {
@@ -51,8 +53,14 @@ struct BusReq {
   char id[24] = "";        // Bus ARS-ID or TAGO subwayStationId
   char query[48] = "";     // Subway search keyword
   char upDown[4] = "";     // Subway: "U" or "D"
+  char dayCode[4] = "";    // Subway: "01" | "02" | "03" (blank = today)
   char lineName[32] = "";  // Subway route name
   char dirName[40] = "";   // Subway direction text
+};
+
+struct PendingCacheWrite {
+  std::string path;
+  std::string json;
 };
 
 enum class StopsSubMode : uint8_t {
@@ -98,6 +106,14 @@ static int dirPickSel = 0;  // 0=U, 1=D
 static bool pendingAutoNameSave = false;
 static std::string pendingAutoNameArs;
 static std::string pendingAutoNameVal;
+
+// SPI-safe microSD offline transit cache state
+static std::vector<PendingCacheWrite> pendingCacheWrites;  // guarded by busMutex
+static bool pendingOfflineFallback = false;                // guarded by busMutex
+static bool showingOffline = false;
+static unsigned long lastOfflineTickMs = 0;
+static unsigned long lastBgSyncMs = 0;
+static std::vector<std::string> bgCheckedKeys;
 
 static int arrivalScroll = 0;
 static int stopSel = 0;
@@ -328,19 +344,371 @@ static int measureUtf8MonoPx(const char* s) {
 }
 
 // ===========================================================================
+// Offline SD Cache Path, Serialization, and RTC Estimation Helpers
+// ===========================================================================
+
+static std::string sanitizeCacheToken(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (char c : raw) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') || c == '_' || c == '-') {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+static std::string busCachePath(const std::string& arsId) {
+  return "/prodigy/transit/bus_" + sanitizeCacheToken(arsId) + ".json";
+}
+
+static std::string subwayCachePath(const std::string& stationId,
+                                   const std::string& upDown,
+                                   const char* dayCode) {
+  std::string ud = (upDown == "D") ? "D" : "U";
+  std::string dc = (dayCode && dayCode[0]) ? dayCode : "01";
+  return "/prodigy/transit/sub_" + sanitizeCacheToken(stationId) + "_" + ud + "_" + dc + ".json";
+}
+
+static void queueCacheWrite(const std::string& path, std::string&& json) {
+  if (path.empty() || json.empty() || !busMutex) return;
+  xSemaphoreTake(busMutex, portMAX_DELAY);
+  // Replace if same path is already queued; cap queue at 8 entries
+  for (auto& pw : pendingCacheWrites) {
+    if (pw.path == path) {
+      pw.json = std::move(json);
+      xSemaphoreGive(busMutex);
+      return;
+    }
+  }
+  if (pendingCacheWrites.size() < 8) {
+    pendingCacheWrites.push_back({path, std::move(json)});
+  }
+  xSemaphoreGive(busMutex);
+}
+
+// Parse bus firstTm/lastTm: handles "0600  " (4 digits) or "20261204043000" (14 digits) or "04:30"
+static std::string normalizeHm4(const std::string& raw) {
+  std::string d;
+  d.reserve(14);
+  for (char c : raw) {
+    if (c >= '0' && c <= '9') d.push_back(c);
+  }
+  if (d.size() >= 12) return d.substr(8, 4);  // YYYYMMDDHHMM(SS) -> HHMM
+  if (d.size() == 6) return d.substr(0, 4);   // HHMMSS -> HHMM
+  if (d.size() == 5) return "0" + d.substr(0, 3);
+  if (d.size() == 4) return d;
+  if (d.size() == 3) return "0" + d;
+  return "";
+}
+
+static int parseHm4ToSec(const std::string& hm4) {
+  if (hm4.size() < 4) return -1;
+  int hh = (hm4[0] - '0') * 10 + (hm4[1] - '0');
+  int mm = (hm4[2] - '0') * 10 + (hm4[3] - '0');
+  if (hh < 0 || hh > 28 || mm < 0 || mm > 59) return -1;
+  return hh * 3600 + mm * 60;
+}
+
+static bool isSameLocalDay(time_t a, time_t b) {
+  struct tm ta, tb;
+  localtime_r(&a, &ta);
+  localtime_r(&b, &tb);
+  return ta.tm_year == tb.tm_year && ta.tm_yday == tb.tm_yday;
+}
+
+// SPI-safe: called ONLY from main loop when !spiBusy
+static bool loadBusOfflineArrivals(const std::string& arsId) {
+  if (arsId.empty()) return false;
+  std::string raw;
+  std::string path = busCachePath(arsId);
+  if (!storageReadCacheFile(path.c_str(), raw)) return false;
+
+  cJSON* root = cJSON_Parse(raw.c_str());
+  if (!root) return false;
+
+  std::string cachedStop = jStrCI(root, "stop");
+  const cJSON* routes = cJSON_GetObjectItem(root, "routes");
+
+  time_t nowEpoch = time(nullptr);
+  bool hasRtc = (nowEpoch > 1700000000);
+  int nowSec = 0;
+  if (hasRtc) {
+    struct tm t;
+    localtime_r(&nowEpoch, &t);
+    nowSec = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+  }
+
+  std::vector<BusArrivalRow> est;
+  if (cJSON_IsArray(routes)) {
+    const cJSON* el = nullptr;
+    cJSON_ArrayForEach(el, routes) {
+      if (!cJSON_IsObject(el)) continue;
+      std::string rt = jStrCI(el, "r");
+      if (rt.empty()) continue;
+      std::string dir = jStrCI(el, "d");
+      std::string fStr = normalizeHm4(jStrCI(el, "f"));
+      std::string lStr = normalizeHm4(jStrCI(el, "l"));
+      const cJSON* tv = cJSON_GetObjectItem(el, "t");
+      int termMin = cJSON_IsNumber(tv) ? tv->valueint : 0;
+      const cJSON* ov = cJSON_GetObjectItem(el, "obs");
+      time_t obsEpoch = cJSON_IsNumber(ov) ? (time_t)(ov->valuedouble) : 0;
+
+      int firstSec = parseHm4ToSec(fStr);
+      int lastSec = parseHm4ToSec(lStr);
+      if (firstSec < 0) firstSec = 5 * 3600;
+      if (lastSec < 0) lastSec = 23 * 3600 + 30 * 60;
+      if (lastSec <= firstSec) lastSec += 24 * 3600;  // Post-midnight last bus (e.g. 00:30)
+
+      BusArrivalRow row;
+      row.route = rt;
+      row.direction = dir;
+
+      if (!hasRtc || termMin <= 0) {
+        char buf[64];
+        if (termMin > 0) snprintf(buf, sizeof(buf), "배차 %d분 (%s~%s)", termMin,
+                                  formatSecHHMM(firstSec).c_str(), formatSecHHMM(lastSec).c_str());
+        else snprintf(buf, sizeof(buf), "첫차 %s / 막차 %s",
+                      formatSecHHMM(firstSec).c_str(), formatSecHHMM(lastSec).c_str());
+        row.msg1 = buf;
+        row.msg2 = "오프라인 캐시";
+        row.sec1 = 999999;
+      } else {
+        int cmpNow = nowSec;
+        if (lastSec >= 24 * 3600 && nowSec < 4 * 3600) cmpNow = nowSec + 24 * 3600;
+
+        if (cmpNow < firstSec) {
+          int eta = firstSec - cmpNow;
+          row.msg1 = "첫차 예정 (" + formatSecHHMM(firstSec) + ")";
+          char m2[48];
+          snprintf(m2, sizeof(m2), "배차 %d분 · 오프라인 예상", termMin);
+          row.msg2 = m2;
+          row.sec1 = eta;
+          row.arrivingSoon = (eta <= 180);
+        } else if (cmpNow > lastSec) {
+          row.msg1 = "운행종료 (막차 " + formatSecHHMM(lastSec) + ")";
+          row.msg2 = "첫차 " + formatSecHHMM(firstSec) + " · 오프라인";
+          row.sec1 = 999999;
+        } else {
+          int termSec = termMin * 60;
+          int anchorSec = firstSec;
+          if (obsEpoch > 1700000000 && isSameLocalDay(obsEpoch, nowEpoch)) {
+            long delta = (long)(nowEpoch - obsEpoch);
+            if (delta >= -3600 && delta <= 6 * 3600) {
+              struct tm to;
+              localtime_r(&obsEpoch, &to);
+              anchorSec = to.tm_hour * 3600 + to.tm_min * 60 + to.tm_sec;
+              if (lastSec >= 24 * 3600 && anchorSec < 4 * 3600) anchorSec += 24 * 3600;
+            }
+          }
+          // Find smallest nextSec = anchorSec + k*termSec >= cmpNow
+          int diff = cmpNow - anchorSec;
+          int rem;
+          if (diff >= 0) {
+            int mod = diff % termSec;
+            rem = (mod == 0) ? 0 : (termSec - mod);
+          } else {
+            rem = (-diff) % termSec;
+          }
+          int nextSec = cmpNow + rem;
+          int next2Sec = nextSec + termSec;
+          row.sec1 = (rem < 1) ? 1 : rem;
+          row.arrivingSoon = (rem <= 180);
+
+          if (rem <= 60) {
+            row.msg1 = "~곧 도착 (" + formatSecHHMM(nextSec) + ")";
+          } else {
+            char m1[48];
+            snprintf(m1, sizeof(m1), "~%d분 후 (%s)", (rem + 30) / 60, formatSecHHMM(nextSec).c_str());
+            row.msg1 = m1;
+          }
+
+          char m2[56];
+          if (next2Sec <= lastSec) {
+            snprintf(m2, sizeof(m2), "다음 ~%s (배차 %d분)", formatSecHHMM(next2Sec).c_str(), termMin);
+          } else {
+            snprintf(m2, sizeof(m2), "막차 %s (배차 %d분)", formatSecHHMM(lastSec).c_str(), termMin);
+          }
+          row.msg2 = m2;
+        }
+      }
+      est.push_back(std::move(row));
+    }
+  }
+  cJSON_Delete(root);
+
+  if (est.empty()) return false;
+
+  std::sort(est.begin(), est.end(), [](const BusArrivalRow& a, const BusArrivalRow& b) {
+    if (a.sec1 != b.sec1) return a.sec1 < b.sec1;
+    return a.route < b.route;
+  });
+
+  char hhmm[8];
+  rtcFormatHHMM(hhmm, sizeof(hhmm));
+
+  xSemaphoreTake(busMutex, portMAX_DELAY);
+  arrivals = std::move(est);
+  activeType = TransitType::BUS;
+  activeArsId = arsId;
+  if (!cachedStop.empty() && (activeStopName.empty() || activeStopName == arsId)) {
+    activeStopName = cachedStop;
+  }
+  lastUpdateTime = hhmm;
+  busStatus = "OFFLINE 예상";
+  arrivalScroll = 0;
+  size_t cnt = arrivals.size();
+  xSemaphoreGive(busMutex);
+
+  showingOffline = true;
+  lastOfflineTickMs = millis();
+  Serial.printf("[BUS] OFFLINE estimated %u routes from SD (%s)\n", (unsigned)cnt, path.c_str());
+  return true;
+}
+
+// SPI-safe: called ONLY from main loop when !spiBusy
+static bool loadSubwayOfflineArrivals(const std::string& stationId, const std::string& upDown) {
+  if (stationId.empty()) return false;
+  const char* dayCode = todayDailyTypeCode();
+  const char* usedDay = dayCode;
+  std::string path = subwayCachePath(stationId, upDown, dayCode);
+  std::string raw;
+  if (!storageReadCacheFile(path.c_str(), raw)) {
+    // Fallback to weekday schedule ("01") if weekend/holiday file not cached yet
+    if (strcmp(dayCode, "01") != 0) {
+      usedDay = "01";
+      path = subwayCachePath(stationId, upDown, "01");
+      if (!storageReadCacheFile(path.c_str(), raw)) return false;
+    } else {
+      return false;
+    }
+  }
+
+  cJSON* root = cJSON_Parse(raw.c_str());
+  if (!root) return false;
+  const cJSON* arr = cJSON_GetObjectItem(root, "t");
+
+  time_t nowEpoch = time(nullptr);
+  bool hasRtc = (nowEpoch > 1700000000);
+  int nowSec = 0;
+  if (hasRtc) {
+    struct tm t;
+    localtime_r(&nowEpoch, &t);
+    nowSec = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+  }
+
+  const char* dayName = dailyTypeLabel(usedDay);
+  const char* udLabel = (upDown == "D") ? "하행(외선)" : "상행(내선)";
+  std::vector<BusArrivalRow> parsed;
+  int totalRaw = 0;
+
+  if (cJSON_IsArray(arr)) {
+    const cJSON* el = nullptr;
+    cJSON_ArrayForEach(el, arr) {
+      if (!cJSON_IsString(el) || !el->valuestring) continue;
+      totalRaw++;
+      std::string entry = el->valuestring;
+      size_t bar = entry.find('|');
+      std::string tStr = (bar != std::string::npos) ? entry.substr(0, bar) : entry;
+      std::string endNm = (bar != std::string::npos) ? entry.substr(bar + 1) : "";
+      int tSec = parseHmsToSec(tStr);
+      if (tSec < 0) continue;
+
+      int diff = 0;
+      if (hasRtc) {
+        int cmpNow = nowSec;
+        if (nowSec < 4 * 3600 && tSec >= 24 * 3600) cmpNow = nowSec + 24 * 3600;
+        diff = tSec - cmpNow;
+        if (diff < -30) continue;
+      } else {
+        diff = tSec;
+      }
+
+      BusArrivalRow row;
+      row.route = formatSecHHMM(tSec);
+      row.sec1 = (diff < 1) ? 1 : diff;
+      row.arrivingSoon = (hasRtc && diff <= 180);
+
+      if (!hasRtc) {
+        row.msg1 = row.route + " 출발 예정";
+      } else if (diff <= 60) {
+        row.msg1 = "곧 도착 (" + row.route + ")";
+      } else if (diff < 3600) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "%d분 후 (%s)", (diff + 30) / 60, row.route.c_str());
+        row.msg1 = buf;
+      } else {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%d시간 %d분 후 (%s)", diff / 3600, (diff % 3600) / 60, row.route.c_str());
+        row.msg1 = buf;
+      }
+      row.direction = endNm.empty() ? udLabel : (endNm + " 행");
+      row.msg2 = std::string(udLabel) + " · " + dayName;
+      parsed.push_back(std::move(row));
+    }
+  }
+  cJSON_Delete(root);
+
+  std::sort(parsed.begin(), parsed.end(), [](const BusArrivalRow& a, const BusArrivalRow& b) {
+    return a.sec1 < b.sec1;
+  });
+  if (parsed.size() > 25) parsed.resize(25);
+
+  char hhmm[8];
+  rtcFormatHHMM(hhmm, sizeof(hhmm));
+
+  xSemaphoreTake(busMutex, portMAX_DELAY);
+  arrivals = std::move(parsed);
+  activeType = TransitType::SUBWAY;
+  activeArsId = stationId;
+  lastUpdateTime = hhmm;
+  if (arrivals.empty()) {
+    busStatus = (totalRaw > 0) ? "OFFLINE 운행 종료" : "OFFLINE 시간표 없음";
+  } else {
+    busStatus = std::string("OFFLINE ") + dayName + " 시간표";
+  }
+  arrivalScroll = 0;
+  size_t cnt = arrivals.size();
+  xSemaphoreGive(busMutex);
+
+  showingOffline = true;
+  lastOfflineTickMs = millis();
+  Serial.printf("[SUBWAY] OFFLINE loaded %u trains from SD (%s)\n", (unsigned)cnt, path.c_str());
+  return (totalRaw > 0);
+}
+
+static bool isCacheFresh(const std::string& path, long maxAgeSec) {
+  std::string raw;
+  if (!storageReadCacheFile(path.c_str(), raw)) return false;
+  cJSON* root = cJSON_Parse(raw.c_str());
+  if (!root) return false;
+  const cJSON* ts = cJSON_GetObjectItem(root, "ts");
+  time_t cachedAt = cJSON_IsNumber(ts) ? (time_t)(ts->valuedouble) : 0;
+  cJSON_Delete(root);
+  time_t now = time(nullptr);
+  if (now < 1700000000 || cachedAt < 1700000000) return true;  // Have cache, no valid RTC to expire
+  return (now - cachedAt) < maxAgeSec;
+}
+
+// ===========================================================================
 // Network Workers: Bus Arrivals + TAGO Subway Search / Dir Probe / Schedule
 // ===========================================================================
 
-static bool fetchBusArrivalsWorker(const std::string& arsId) {
+static bool fetchBusArrivalsWorker(const std::string& arsId, bool backgroundOnly = false) {
   if (arsId.empty()) {
-    setBusStatus("Select a registered stop");
+    if (!backgroundOnly) setBusStatus("Select a registered stop");
     return false;
   }
   if (!wifiMgrIsConnected()) {
-    setBusStatus("Wi-Fi not connected");
+    if (!backgroundOnly) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      pendingOfflineFallback = true;
+      xSemaphoreGive(busMutex);
+    }
     return false;
   }
-  setBusStatus("Fetching bus arrivals...");
+  if (!backgroundOnly) setBusStatus("Fetching bus arrivals...");
 
   std::string url;
   if (gConfig.busApiKey[0]) {
@@ -355,24 +723,44 @@ static bool fetchBusArrivalsWorker(const std::string& arsId) {
     if (gConfig.busApiKey[0]) {
       url = "http://m.bus.go.kr/mBus/bus/getStationByUid.bms?arsId=" + urlEncodeUtf8(arsId);
       if (!httpGetJson(url, body)) {
-        setBusStatus("Network error");
+        if (!backgroundOnly) {
+          xSemaphoreTake(busMutex, portMAX_DELAY);
+          busStatus = "Network error";
+          pendingOfflineFallback = true;
+          xSemaphoreGive(busMutex);
+        }
         return false;
       }
     } else {
-      setBusStatus("Network error");
+      if (!backgroundOnly) {
+        xSemaphoreTake(busMutex, portMAX_DELAY);
+        busStatus = "Network error";
+        pendingOfflineFallback = true;
+        xSemaphoreGive(busMutex);
+      }
       return false;
     }
   }
 
   cJSON* root = cJSON_Parse(body.c_str());
   if (!root) {
-    setBusStatus("JSON parse error");
+    if (!backgroundOnly) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      busStatus = "JSON parse error";
+      pendingOfflineFallback = true;
+      xSemaphoreGive(busMutex);
+    }
     return false;
   }
 
   const cJSON* items = extractBusItemArray(root);
   std::vector<BusArrivalRow> parsed;
   std::string stopNmFound;
+  time_t nowEpoch = time(nullptr);
+
+  // Build compact offline schedule cache JSON (firstTm, lastTm, term, last observed arrival)
+  cJSON* cacheRoot = cJSON_CreateObject();
+  cJSON* cacheRoutes = cJSON_CreateArray();
 
   if (cJSON_IsArray(items)) {
     const cJSON* el = nullptr;
@@ -400,10 +788,57 @@ static bool fetchBusArrivalsWorker(const std::string& arsId) {
         row.sec1 = 999999;
       }
 
-      if (!row.route.empty()) parsed.push_back(std::move(row));
+      if (!row.route.empty()) {
+        if (cacheRoutes) {
+          std::string fHm = normalizeHm4(jStrCI(el, "firstTm"));
+          std::string lHm = normalizeHm4(jStrCI(el, "lastTm"));
+          std::string termStr = jStrCI(el, "term");
+          int termMin = termStr.empty() ? 0 : atoi(termStr.c_str());
+          cJSON* cr = cJSON_CreateObject();
+          cJSON_AddStringToObject(cr, "r", row.route.c_str());
+          if (!row.direction.empty()) cJSON_AddStringToObject(cr, "d", row.direction.c_str());
+          if (!fHm.empty()) cJSON_AddStringToObject(cr, "f", fHm.c_str());
+          if (!lHm.empty()) cJSON_AddStringToObject(cr, "l", lHm.c_str());
+          if (termMin > 0) cJSON_AddNumberToObject(cr, "t", termMin);
+          if (nowEpoch > 1700000000 && sec > 0 && sec < 7200) {
+            cJSON_AddNumberToObject(cr, "obs", (double)(nowEpoch + sec));
+          }
+          cJSON_AddItemToArray(cacheRoutes, cr);
+        }
+        parsed.push_back(std::move(row));
+      }
     }
   }
   cJSON_Delete(root);
+
+  // Queue SPI-safe SD cache write whenever we got at least 1 route
+  if (cacheRoot && cacheRoutes) {
+    if (cJSON_GetArraySize(cacheRoutes) > 0) {
+      cJSON_AddNumberToObject(cacheRoot, "ts", (double)nowEpoch);
+      if (!stopNmFound.empty()) cJSON_AddStringToObject(cacheRoot, "stop", stopNmFound.c_str());
+      cJSON_AddItemToObject(cacheRoot, "routes", cacheRoutes);
+      char* dumped = cJSON_PrintUnformatted(cacheRoot);
+      if (dumped) {
+        queueCacheWrite(busCachePath(arsId), std::string(dumped));
+        free(dumped);
+      }
+    } else {
+      cJSON_Delete(cacheRoutes);
+    }
+    cJSON_Delete(cacheRoot);
+  }
+
+  if (backgroundOnly) {
+    if (!stopNmFound.empty()) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      pendingAutoNameArs = arsId;
+      pendingAutoNameVal = stopNmFound;
+      pendingAutoNameSave = true;
+      xSemaphoreGive(busMutex);
+    }
+    Serial.printf("[BUS] BG cached %u routes for #%s\n", (unsigned)parsed.size(), arsId.c_str());
+    return !parsed.empty();
+  }
 
   std::sort(parsed.begin(), parsed.end(), [](const BusArrivalRow& a, const BusArrivalRow& b) {
     if (a.sec1 != b.sec1) return a.sec1 < b.sec1;
@@ -428,9 +863,11 @@ static bool fetchBusArrivalsWorker(const std::string& arsId) {
   lastUpdateTime = hhmm;
   busStatus = arrivals.empty() ? "No active buses" : "Live OK";
   arrivalScroll = 0;
+  pendingOfflineFallback = false;
   std::string logName = activeStopName;
   size_t logCnt = arrivals.size();
   xSemaphoreGive(busMutex);
+  showingOffline = false;
 
   Serial.printf("[BUS] Loaded %u routes for %s (%s)\n",
                 (unsigned)logCnt, logName.c_str(), arsId.c_str());
@@ -593,24 +1030,28 @@ static bool fetchSubwayProbeDirsWorker(const std::string& stationId) {
   return true;
 }
 
-static bool fetchSubwayArrivalsWorker(const BusReq& req) {
+static bool fetchSubwayArrivalsWorker(const BusReq& req, bool backgroundOnly = false) {
   std::string stationId = req.id;
   std::string ud = req.upDown[0] ? req.upDown : "U";
   if (stationId.empty()) {
-    setBusStatus("Select a subway station");
+    if (!backgroundOnly) setBusStatus("Select a subway station");
     return false;
   }
   if (!wifiMgrIsConnected()) {
-    setBusStatus("Wi-Fi not connected");
+    if (!backgroundOnly) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      pendingOfflineFallback = true;
+      xSemaphoreGive(busMutex);
+    }
     return false;
   }
   if (!gConfig.busApiKey[0]) {
-    setBusStatus("Settings > Transit API Key 설정 필요");
+    if (!backgroundOnly) setBusStatus("Settings > Transit API Key 설정 필요");
     return false;
   }
-  setBusStatus("시간표 조회 중...");
+  if (!backgroundOnly) setBusStatus("시간표 조회 중...");
 
-  const char* dayCode = todayDailyTypeCode();
+  const char* dayCode = req.dayCode[0] ? req.dayCode : todayDailyTypeCode();
   const char* dayName = dailyTypeLabel(dayCode);
   const char* udLabel = (ud == "D") ? "하행(외선)" : "상행(내선)";
 
@@ -623,20 +1064,30 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req) {
 
   std::string body;
   if (!httpGetJson(url, body)) {
-    setBusStatus("TAGO 네트워크 오류");
+    if (!backgroundOnly) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      busStatus = "TAGO 네트워크 오류";
+      pendingOfflineFallback = true;
+      xSemaphoreGive(busMutex);
+    }
     return false;
   }
 
   cJSON* root = cJSON_Parse(body.c_str());
   if (!root) {
-    setBusStatus("TAGO JSON 파싱 오류");
+    if (!backgroundOnly) {
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      busStatus = "TAGO JSON 파싱 오류";
+      pendingOfflineFallback = true;
+      xSemaphoreGive(busMutex);
+    }
     return false;
   }
 
   std::string apiErr = extractDataGoKrError(root);
   if (!apiErr.empty()) {
     cJSON_Delete(root);
-    setBusStatus(apiErr);
+    if (!backgroundOnly) setBusStatus(apiErr);
     return false;
   }
 
@@ -651,6 +1102,8 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req) {
 
   std::vector<BusArrivalRow> parsed;
   int totalRaw = 0;
+  cJSON* cacheRoot = cJSON_CreateObject();
+  cJSON* cacheTimes = cJSON_CreateArray();
 
   forEachTagoItem(root, [&](const cJSON* el) {
     totalRaw++;
@@ -660,6 +1113,16 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req) {
     std::string useTime = !dep.empty() ? dep : arr;
     int tSec = parseHmsToSec(useTime);
     if (tSec < 0) return;
+
+    // Save compact "HHMMSS|종착역" entry to SD offline timetable cache
+    if (cacheTimes) {
+      char t6[8];
+      snprintf(t6, sizeof(t6), "%02d%02d%02d", tSec / 3600, (tSec % 3600) / 60, tSec % 60);
+      std::string entry = std::string(t6) + "|" + endNm;
+      cJSON_AddItemToArray(cacheTimes, cJSON_CreateString(entry.c_str()));
+    }
+
+    if (backgroundOnly) return;
 
     int diff = 0;
     if (hasRtc) {
@@ -696,6 +1159,28 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req) {
   });
   cJSON_Delete(root);
 
+  // Queue SPI-safe SD timetable write whenever valid schedules were returned
+  if (cacheRoot && cacheTimes) {
+    if (cJSON_GetArraySize(cacheTimes) > 0) {
+      cJSON_AddNumberToObject(cacheRoot, "ts", (double)nowEpoch);
+      cJSON_AddItemToObject(cacheRoot, "t", cacheTimes);
+      char* dumped = cJSON_PrintUnformatted(cacheRoot);
+      if (dumped) {
+        queueCacheWrite(subwayCachePath(stationId, ud, dayCode), std::string(dumped));
+        free(dumped);
+      }
+    } else {
+      cJSON_Delete(cacheTimes);
+    }
+    cJSON_Delete(cacheRoot);
+  }
+
+  if (backgroundOnly) {
+    Serial.printf("[SUBWAY] BG cached %d trains for %s (%s day=%s)\n",
+                  totalRaw, stationId.c_str(), ud.c_str(), dayCode);
+    return totalRaw > 0;
+  }
+
   std::sort(parsed.begin(), parsed.end(), [](const BusArrivalRow& a, const BusArrivalRow& b) {
     return a.sec1 < b.sec1;
   });
@@ -715,9 +1200,11 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req) {
     busStatus = std::string(dayName) + " 시간표";
   }
   arrivalScroll = 0;
+  pendingOfflineFallback = false;
   size_t logCnt = arrivals.size();
   std::string logName = activeStopName;
   xSemaphoreGive(busMutex);
+  showingOffline = false;
 
   Serial.printf("[SUBWAY] Loaded %u upcoming trains (raw=%d) for %s (%s %s)\n",
                 (unsigned)logCnt, totalRaw, logName.c_str(), stationId.c_str(), ud.c_str());
@@ -729,6 +1216,7 @@ static void busNetTask(void*) {
   for (;;) {
     if (xQueueReceive(busReqQueue, &req, portMAX_DELAY) == pdTRUE) {
       busBusy = true;
+      bool silentBg = false;
       switch (req.kind) {
         case BusReqKind::BUS_ARRIVALS: {
           std::string id = req.id;
@@ -737,7 +1225,7 @@ static void busNetTask(void*) {
             id = activeArsId;
             xSemaphoreGive(busMutex);
           }
-          if (!id.empty()) fetchBusArrivalsWorker(id);
+          if (!id.empty()) fetchBusArrivalsWorker(id, false);
           lastAutoRefreshMs = millis();
           break;
         }
@@ -748,12 +1236,20 @@ static void busNetTask(void*) {
           fetchSubwayProbeDirsWorker(req.id);
           break;
         case BusReqKind::SUBWAY_ARRIVALS:
-          fetchSubwayArrivalsWorker(req);
+          fetchSubwayArrivalsWorker(req, false);
           lastAutoRefreshMs = millis();
+          break;
+        case BusReqKind::BG_CACHE_BUS:
+          silentBg = true;
+          if (req.id[0]) fetchBusArrivalsWorker(req.id, true);
+          break;
+        case BusReqKind::BG_CACHE_SUBWAY:
+          silentBg = true;
+          if (req.id[0]) fetchSubwayArrivalsWorker(req, true);
           break;
       }
       busBusy = false;
-      if (gScreen == AppScreen::BUS_ARRIVAL || gScreen == AppScreen::BUS_STOPS) {
+      if (!silentBg && (gScreen == AppScreen::BUS_ARRIVAL || gScreen == AppScreen::BUS_STOPS)) {
         gScreenDirty = true;
       }
     }
@@ -800,10 +1296,33 @@ static void enqueueActiveRefresh() {
   TransitType t = activeType;
   std::string id = activeArsId;
   std::string ud = activeUpDown;
+  if (!wifiMgrIsConnected()) {
+    pendingOfflineFallback = true;
+    xSemaphoreGive(busMutex);
+    return;
+  }
   xSemaphoreGive(busMutex);
   if (id.empty()) return;
   if (t == TransitType::SUBWAY) enqueueSubwayArrivals(id, ud);
   else enqueueBusFetch(id.c_str());
+}
+
+static void enqueueBgCacheBus(const char* arsId) {
+  if (!busReqQueue || !arsId || !arsId[0]) return;
+  BusReq r;
+  r.kind = BusReqKind::BG_CACHE_BUS;
+  strncpy(r.id, arsId, sizeof(r.id) - 1);
+  xQueueSend(busReqQueue, &r, 0);
+}
+
+static void enqueueBgCacheSubway(const char* stationId, const char* upDown, const char* dayCode) {
+  if (!busReqQueue || !stationId || !stationId[0]) return;
+  BusReq r;
+  r.kind = BusReqKind::BG_CACHE_SUBWAY;
+  strncpy(r.id, stationId, sizeof(r.id) - 1);
+  strncpy(r.upDown, (upDown && upDown[0]) ? upDown : "U", sizeof(r.upDown) - 1);
+  strncpy(r.dayCode, (dayCode && dayCode[0]) ? dayCode : "01", sizeof(r.dayCode) - 1);
+  xQueueSend(busReqQueue, &r, 0);
 }
 
 // ===========================================================================
@@ -864,14 +1383,23 @@ static void openRegisteredStop(int idx) {
   activeDirName = st.dirName;
   arrivals.clear();
   arrivalScroll = 0;
-  busStatus = (st.type == TransitType::SUBWAY) ? "시간표 조회 중..." : "Fetching arrivals...";
+  if (!wifiMgrIsConnected()) {
+    busStatus = "오프라인 캐시 로딩...";
+    pendingOfflineFallback = true;
+  } else {
+    busStatus = (st.type == TransitType::SUBWAY) ? "시간표 조회 중..." : "Fetching arrivals...";
+    pendingOfflineFallback = false;
+  }
   xSemaphoreGive(busMutex);
+  showingOffline = false;
 
   lastAutoRefreshMs = millis();
-  if (st.type == TransitType::SUBWAY) {
-    enqueueSubwayArrivals(st.arsId, st.upDown[0] ? st.upDown : "U");
-  } else {
-    enqueueBusFetch(st.arsId);
+  if (wifiMgrIsConnected()) {
+    if (st.type == TransitType::SUBWAY) {
+      enqueueSubwayArrivals(st.arsId, st.upDown[0] ? st.upDown : "U");
+    } else {
+      enqueueBusFetch(st.arsId);
+    }
   }
   gScreen = AppScreen::BUS_ARRIVAL;
   gScreenDirty = true;
@@ -1062,30 +1590,140 @@ void busOnEnter() {
   }
 }
 
-void busLoop() {
-  // Persist auto-discovered official Korean bus stop name (stNm) safely on main loop
-  bool doSaveName = false;
-  std::string arsToFill, nameToFill;
-  if (busMutex && xSemaphoreTake(busMutex, 0) == pdTRUE) {
-    if (pendingAutoNameSave) {
-      pendingAutoNameSave = false;
-      arsToFill = pendingAutoNameArs;
-      nameToFill = pendingAutoNameVal;
-      doSaveName = true;
-    }
-    xSemaphoreGive(busMutex);
+static bool isBgChecked(const std::string& key) {
+  for (const auto& k : bgCheckedKeys) {
+    if (k == key) return true;
   }
-  if (doSaveName && !arsToFill.empty() && !nameToFill.empty()) {
-    int idx = findSavedBusStopByArs(arsToFill);
-    if (idx >= 0 && gConfig.busStops[idx].name[0] == '\0') {
-      strncpy(gConfig.busStops[idx].name, nameToFill.c_str(), sizeof(gConfig.busStops[idx].name) - 1);
-      gConfig.busStops[idx].name[sizeof(gConfig.busStops[idx].name) - 1] = '\0';
-      storageSaveConfig(gConfig);
-      if (gScreen == AppScreen::BUS_STOPS) gScreenDirty = true;
+  return false;
+}
+
+static void runOfflineFallbackForActive() {
+  xSemaphoreTake(busMutex, portMAX_DELAY);
+  TransitType t = activeType;
+  std::string id = activeArsId;
+  std::string ud = activeUpDown.empty() ? "U" : activeUpDown;
+  xSemaphoreGive(busMutex);
+
+  bool ok = (t == TransitType::SUBWAY)
+                ? loadSubwayOfflineArrivals(id, ud)
+                : loadBusOfflineArrivals(id);
+  if (!ok) {
+    showingOffline = true;
+    lastOfflineTickMs = millis();
+    setBusStatus(wifiMgrIsConnected() ? "네트워크 오류 (캐시 없음)" : "오프라인 (Wi-Fi 연결 후 캐시 필요)");
+  } else {
+    gScreenDirty = true;
+  }
+}
+
+void busLoop(bool spiBusy) {
+  // 1) SPI-safe main-loop SD operations (only run when E-Ink is NOT using SPI2!)
+  if (!spiBusy) {
+    // 1a) Persist auto-discovered official Korean bus stop name (stNm)
+    bool doSaveName = false;
+    std::string arsToFill, nameToFill;
+    // 1b) Pop 1 queued SD transit cache write
+    bool doCacheWrite = false;
+    PendingCacheWrite cw;
+    // 1c) Check if offline SD fallback was requested
+    bool doOffline = false;
+
+    if (busMutex && xSemaphoreTake(busMutex, 0) == pdTRUE) {
+      if (pendingAutoNameSave) {
+        pendingAutoNameSave = false;
+        arsToFill = pendingAutoNameArs;
+        nameToFill = pendingAutoNameVal;
+        doSaveName = true;
+      }
+      if (!pendingCacheWrites.empty()) {
+        cw = std::move(pendingCacheWrites.front());
+        pendingCacheWrites.erase(pendingCacheWrites.begin());
+        doCacheWrite = true;
+      }
+      if (pendingOfflineFallback) {
+        pendingOfflineFallback = false;
+        doOffline = true;
+      }
+      xSemaphoreGive(busMutex);
+    }
+
+    if (doSaveName && !arsToFill.empty() && !nameToFill.empty()) {
+      int idx = findSavedBusStopByArs(arsToFill);
+      if (idx >= 0 && gConfig.busStops[idx].name[0] == '\0') {
+        strncpy(gConfig.busStops[idx].name, nameToFill.c_str(), sizeof(gConfig.busStops[idx].name) - 1);
+        gConfig.busStops[idx].name[sizeof(gConfig.busStops[idx].name) - 1] = '\0';
+        storageSaveConfig(gConfig);
+        if (gScreen == AppScreen::BUS_STOPS) gScreenDirty = true;
+      }
+    }
+
+    if (doCacheWrite && !cw.path.empty() && !cw.json.empty()) {
+      bool ok = storageWriteCacheFile(cw.path.c_str(), cw.json.c_str(), cw.json.size());
+      Serial.printf("[TRANSIT_CACHE] Saved %s (%uB, ok=%d)\n",
+                    cw.path.c_str(), (unsigned)cw.json.size(), ok ? 1 : 0);
+    }
+
+    if (doOffline) {
+      runOfflineFallbackForActive();
+    }
+
+    // 1d) Quiet background SD cache sync when Wi-Fi is connected (1 stop every 4s after 12s boot)
+    const unsigned long now = millis();
+    if (wifiMgrIsConnected() && !busBusy && now > 12000 &&
+        (lastBgSyncMs == 0 || (now - lastBgSyncMs) >= 4000) &&
+        !gConfig.busStops.empty()) {
+      lastBgSyncMs = now;
+      for (const auto& st : gConfig.busStops) {
+        if (!st.arsId[0]) continue;
+        if (st.type == TransitType::BUS) {
+          std::string key = std::string("B:") + st.arsId;
+          if (isBgChecked(key)) continue;
+          bgCheckedKeys.push_back(key);
+          std::string path = busCachePath(st.arsId);
+          if (!isCacheFresh(path, 24L * 3600L)) {
+            enqueueBgCacheBus(st.arsId);
+            break;
+          }
+        } else if (gConfig.busApiKey[0]) {
+          static const char* DAY_CODES[3] = { "01", "02", "03" };
+          std::string ud = st.upDown[0] ? st.upDown : "U";
+          bool enqueued = false;
+          for (int d = 0; d < 3; d++) {
+            std::string key = std::string("S:") + st.arsId + ":" + ud + ":" + DAY_CODES[d];
+            if (isBgChecked(key)) continue;
+            bgCheckedKeys.push_back(key);
+            std::string path = subwayCachePath(st.arsId, ud, DAY_CODES[d]);
+            if (!isCacheFresh(path, 7L * 24L * 3600L)) {
+              enqueueBgCacheSubway(st.arsId, ud.c_str(), DAY_CODES[d]);
+              enqueued = true;
+              break;
+            }
+          }
+          if (enqueued) break;
+        }
+      }
     }
   }
 
   if (gScreen != AppScreen::BUS_ARRIVAL) return;
+
+  // 2) If currently displaying offline data and Wi-Fi comes back online -> upgrade to live data!
+  if (showingOffline && wifiMgrIsConnected() && !busBusy && !activeArsId.empty()) {
+    showingOffline = false;
+    lastAutoRefreshMs = millis();
+    enqueueActiveRefresh();
+    return;
+  }
+
+  // 3) Offline periodic countdown recalculation from RTC every 30s
+  if (showingOffline && !wifiMgrIsConnected() && !spiBusy &&
+      (millis() - lastOfflineTickMs >= 30000)) {
+    lastOfflineTickMs = millis();
+    runOfflineFallbackForActive();
+    return;
+  }
+
+  // 4) Online live auto-refresh every 45s
   if (!busBusy && !activeArsId.empty() && wifiMgrIsConnected() &&
       (millis() - lastAutoRefreshMs >= 45000)) {
     lastAutoRefreshMs = millis();
@@ -1121,16 +1759,25 @@ void busSetApiKey(const char* key) {
 
 void busDumpDebug() {
   xSemaphoreTake(busMutex, portMAX_DELAY);
-  Serial.printf("[TRANSIT_DBG] saved=%u type=%s status='%s' id='%s' name='%s' rows=%u keyLen=%u\n",
+  Serial.printf("[TRANSIT_DBG] saved=%u type=%s offline=%d status='%s' id='%s' name='%s' rows=%u keyLen=%u\n",
                 (unsigned)gConfig.busStops.size(),
                 activeType == TransitType::SUBWAY ? "SUB" : "BUS",
+                showingOffline ? 1 : 0,
                 busStatus.c_str(), activeArsId.c_str(), activeStopName.c_str(),
                 (unsigned)arrivals.size(), (unsigned)strlen(gConfig.busApiKey));
   for (size_t i = 0; i < gConfig.busStops.size(); i++) {
     const auto& s = gConfig.busStops[i];
-    Serial.printf("[STOP %u] [%s] id=%s name='%s' line='%s' ud='%s' dir='%s'\n",
+    std::string cp = (s.type == TransitType::SUBWAY)
+                         ? subwayCachePath(s.arsId, s.upDown[0] ? s.upDown : "U", todayDailyTypeCode())
+                         : busCachePath(s.arsId);
+    Serial.printf("[STOP %u] [%s] id=%s name='%s' cache=%d\n",
                   (unsigned)i + 1, s.type == TransitType::SUBWAY ? "SUB" : "BUS",
-                  s.arsId, s.name, s.lineName, s.upDown, s.dirName);
+                  s.arsId, s.name, storageCacheExists(cp.c_str()) ? 1 : 0);
+  }
+  for (size_t i = 0; i < arrivals.size() && i < 5; i++) {
+    const auto& a = arrivals[i];
+    Serial.printf("[ROW %u] [%s] %s | %s (%s)\n",
+                  (unsigned)i, a.route.c_str(), a.msg1.c_str(), a.msg2.c_str(), a.direction.c_str());
   }
   xSemaphoreGive(busMutex);
 }

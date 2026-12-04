@@ -22,4 +22,8 @@ bool storageSaveBookmarks(const ProdigyConfig& cfg);
 // Raw file helpers (checks SD first, then LittleFS)
 bool storageReadFile(const char* path, std::string& out);
 bool storageWriteFile(const char* path, const char* data, size_t len);
+// Cache helpers: writes ONLY to microSD when mounted (LittleFS fallback only if no SD)
+bool storageCacheExists(const char* path);
+bool storageReadCacheFile(const char* path, std::string& out);
+bool storageWriteCacheFile(const char* path, const char* data, size_t len);
 void storageAppendLog(const char* filename, const char* text);

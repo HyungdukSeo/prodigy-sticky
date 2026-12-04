@@ -1055,7 +1055,7 @@ void loop() {
   tailscaleLoop();
   terminalLoop();
   pepeChatLoop();
-  busLoop();
+  busLoop(gRenderer.isRefreshing());
   otaUpdateLoop();
 
   bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning() || voiceNoteIsBusy();

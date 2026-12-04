@@ -16,10 +16,12 @@ static void ensureDirs() {
     if (!SdMan.exists("/prodigy/logs")) SdMan.mkdir("/prodigy/logs");
     if (!SdMan.exists("/prodigy/photos")) SdMan.mkdir("/prodigy/photos");
     if (!SdMan.exists("/prodigy/updates")) SdMan.mkdir("/prodigy/updates");
+    if (!SdMan.exists("/prodigy/transit")) SdMan.mkdir("/prodigy/transit");
     if (!SdMan.exists("/apps")) SdMan.mkdir("/apps");
   }
   if (lfsReady) {
     if (!LittleFS.exists("/prodigy")) LittleFS.mkdir("/prodigy");
+    if (!LittleFS.exists("/prodigy/transit")) LittleFS.mkdir("/prodigy/transit");
   }
 }
 
@@ -109,6 +111,41 @@ bool storageWriteFile(const char* path, const char* data, size_t len) {
     }
   }
   return ok;
+}
+
+bool storageCacheExists(const char* path) {
+  if (!path || !path[0]) return false;
+  if (sdReady) return SdMan.exists(path);
+  if (lfsReady) return LittleFS.exists(path);
+  return false;
+}
+
+bool storageReadCacheFile(const char* path, std::string& out) {
+  return storageReadFile(path, out);
+}
+
+bool storageWriteCacheFile(const char* path, const char* data, size_t len) {
+  if (!path || !data || len == 0) return false;
+  if (sdReady) {
+    SdMan.remove(path);
+    FsFile f;
+    if (SdMan.openFileForWrite("TCH", path, f)) {
+      size_t written = f.write((const uint8_t*)data, len);
+      f.sync();
+      f.close();
+      return written == len;
+    }
+    return false;
+  }
+  if (lfsReady) {
+    File f = LittleFS.open(path, "w");
+    if (f) {
+      size_t written = f.write((const uint8_t*)data, len);
+      f.close();
+      return written == len;
+    }
+  }
+  return false;
 }
 
 void storageAppendLog(const char* filename, const char* text) {

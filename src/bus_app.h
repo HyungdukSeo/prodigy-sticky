@@ -5,7 +5,7 @@
 #include <HalGPIO.h>
 
 void busBegin();
-void busLoop();
+void busLoop(bool spiBusy = false);
 void busOnEnter();
 const char* busStatusShort();
 
