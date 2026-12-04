@@ -18,18 +18,28 @@ class TextInputModal {
             bool passwordMask, SubmitCallback onSubmit,
             CancelCallback onCancel = nullptr);
   void close();
+  void cancelAndClose();
   bool isOpen() const { return active; }
 
+  void loop(bool isRefreshing);
   void draw(GfxRenderer& r);
   bool handleTap(GfxRenderer& r, int x, int y);
   bool handleKey(const KeyEvent& ev);
 
+  int getModalTop(int sh) const;
+  int getKbTop(int sh) const;
+
  private:
+  void markPressed(int keyId);
+
   bool active = false;
   bool mask = false;
   bool shift = false;
   bool symbols = false;
   bool korean = false;
+  int pressedKeyId = -1;
+  bool pressedDrawn = false;
+  unsigned long pressedClearAtMs = 0;
   HangulIme ime;
   std::string titleStr;
   std::string value;

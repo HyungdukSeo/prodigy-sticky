@@ -8,6 +8,7 @@
 class Gt911Touch {
  public:
   struct Point {
+    bool ready = false;
     bool down = false;
     uint16_t x = 0;
     uint16_t y = 0;
@@ -43,12 +44,17 @@ class Gt911Touch {
 
     uint8_t status = 0;
     if (!readReg(0x814E, &status, 1)) return p;
+    if (!(status & 0x80)) {
+      // No fresh GT911 scan frame yet — do not report a spurious finger-up!
+      return p;
+    }
+
     const uint8_t count = status & 0x0F;
-    if (!(status & 0x80) || count == 0) {
-      if (status & 0x80) {
-        uint8_t zero = 0;
-        writeReg(0x814E, &zero, 1);
-      }
+    if (count == 0) {
+      uint8_t zero = 0;
+      writeReg(0x814E, &zero, 1);
+      p.ready = true;
+      p.down = false;
       return p;
     }
 
@@ -70,6 +76,7 @@ class Gt911Touch {
     x = 799 - x;
     y = 479 - y;
 
+    p.ready = true;
     p.down = true;
     p.x = x;
     p.y = y;

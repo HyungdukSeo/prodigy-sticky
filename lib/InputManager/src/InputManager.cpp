@@ -24,15 +24,33 @@ static uint16_t touchDownY = 0;
 static uint16_t touchLastX = 0;
 static uint16_t touchLastY = 0;
 static unsigned long touchDownMs = 0;
+static unsigned long touchLastActiveMs = 0;
+static unsigned long lastTapEmitMs = 0;
+static int lastTapEmitX = -1000;
+static int lastTapEmitY = -1000;
 static uint8_t touchUiOrient = 0;
-static bool pendingTap = false;
-static int pendingTapX = 0;
-static int pendingTapY = 0;
-static InputManager::TouchGesture pendingGesture = InputManager::TouchGesture::NONE;
-static int pendingGStartX = 0;
-static int pendingGStartY = 0;
-static int pendingGEndX = 0;
-static int pendingGEndY = 0;
+
+struct QueuedGesture {
+  InputManager::TouchGesture gesture;
+  int x0;
+  int y0;
+  int x1;
+  int y1;
+};
+static constexpr int GESTURE_Q_CAP = 8;
+static QueuedGesture gestureQ[GESTURE_Q_CAP];
+static int gestureQHead = 0;
+static int gestureQTail = 0;
+
+static void pushGesture(InputManager::TouchGesture g, int x0, int y0, int x1, int y1) {
+  int nextTail = (gestureQTail + 1) % GESTURE_Q_CAP;
+  if (nextTail == gestureQHead) {
+    // Queue full: drop oldest event so recent taps are preserved
+    gestureQHead = (gestureQHead + 1) % GESTURE_Q_CAP;
+  }
+  gestureQ[gestureQTail] = {g, x0, y0, x1, y1};
+  gestureQTail = nextTail;
+}
 
 static void panelToLogical(uint16_t px, uint16_t py, int& lx, int& ly) {
   const int W = 800;
@@ -87,13 +105,20 @@ uint8_t InputManager::getState() {
   if (touchLatch && (millis() - touchLatchMs) > 40) touchLatch = 0;
 
   if (touchReady) {
+    const unsigned long now = millis();
     const auto tp = touch.poll();
-    if (tp.down && !touchDownLast) {
-      touchDownLast = true;
-      touchDownX = touchLastX = tp.x;
-      touchDownY = touchLastY = tp.y;
-      touchDownMs = millis();
-    } else if (!tp.down && touchDownLast) {
+    if (tp.ready && tp.down) {
+      if (!touchDownLast) {
+        touchDownLast = true;
+        touchDownX = touchLastX = tp.x;
+        touchDownY = touchLastY = tp.y;
+        touchDownMs = now;
+      } else {
+        touchLastX = tp.x;
+        touchLastY = tp.y;
+      }
+      touchLastActiveMs = now;
+    } else if (touchDownLast && ((tp.ready && !tp.down) || (!tp.ready && (now - touchLastActiveMs) >= 110))) {
       touchDownLast = false;
       int x0, y0, x1, y1;
       panelToLogical(touchDownX, touchDownY, x0, y0);
@@ -104,31 +129,35 @@ uint8_t InputManager::getState() {
       const int adx = dx < 0 ? -dx : dx;
       const int ady = dy < 0 ? -dy : dy;
 
-      pendingGStartX = x0;
-      pendingGStartY = y0;
-      pendingGEndX = x1;
-      pendingGEndY = y1;
-
+      TouchGesture g = TouchGesture::TAP;
       if (ady >= 70 && ady * 2 >= adx * 3) {
         if (dy > 0 && y0 < 56) {
-          pendingGesture = TouchGesture::SWIPE_DOWN_TOP_EDGE;
+          g = TouchGesture::SWIPE_DOWN_TOP_EDGE;
         } else if (dy < 0 && y0 > (logicalH - 64)) {
-          pendingGesture = TouchGesture::SWIPE_UP_BOTTOM_EDGE;
+          g = TouchGesture::SWIPE_UP_BOTTOM_EDGE;
         } else {
-          pendingGesture = (dy < 0) ? TouchGesture::SWIPE_UP : TouchGesture::SWIPE_DOWN;
+          g = (dy < 0) ? TouchGesture::SWIPE_UP : TouchGesture::SWIPE_DOWN;
         }
       } else if (adx >= 80 && adx * 2 >= ady * 3) {
-        pendingGesture = (dx < 0) ? TouchGesture::SWIPE_LEFT : TouchGesture::SWIPE_RIGHT;
-      } else {
-        pendingGesture = TouchGesture::TAP;
-        pendingTap = true;
-        pendingTapX = x1;
-        pendingTapY = y1;
+        g = (dx < 0) ? TouchGesture::SWIPE_LEFT : TouchGesture::SWIPE_RIGHT;
       }
-    } else if (tp.down) {
-      touchDownLast = true;
-      touchLastX = tp.x;
-      touchLastY = tp.y;
+
+      if (g == TouchGesture::TAP) {
+        // Suppress GT911 capacitive lift-off bounce at the same spot (< 85ms),
+        // while letting fast taps on different keys fire with zero delay.
+        const int rdx = x0 - lastTapEmitX;
+        const int rdy = y0 - lastTapEmitY;
+        const int ardx = rdx < 0 ? -rdx : rdx;
+        const int ardy = rdy < 0 ? -rdy : rdy;
+        if ((now - lastTapEmitMs) >= 85 || ardx > 28 || ardy > 28) {
+          lastTapEmitMs = now;
+          lastTapEmitX = x0;
+          lastTapEmitY = y0;
+          pushGesture(TouchGesture::TAP, x0, y0, x1, y1);
+        }
+      } else {
+        pushGesture(g, x0, y0, x1, y1);
+      }
     }
   }
   state |= touchLatch;
@@ -207,22 +236,22 @@ bool InputManager::isPowerButtonPressed() const {
 void InputManager::setUiOrientation(uint8_t orientation) { touchUiOrient = orientation; }
 
 bool InputManager::consumeTap(int& x, int& y) {
-  if (!pendingTap) return false;
-  pendingTap = false;
-  if (pendingGesture == TouchGesture::TAP) pendingGesture = TouchGesture::NONE;
-  x = pendingTapX;
-  y = pendingTapY;
+  if (gestureQHead == gestureQTail) return false;
+  if (gestureQ[gestureQHead].gesture != TouchGesture::TAP) return false;
+  x = gestureQ[gestureQHead].x0;
+  y = gestureQ[gestureQHead].y0;
+  gestureQHead = (gestureQHead + 1) % GESTURE_Q_CAP;
   return true;
 }
 
 bool InputManager::consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, int& y1) {
-  if (pendingGesture == TouchGesture::NONE) return false;
-  gesture = pendingGesture;
-  pendingGesture = TouchGesture::NONE;
-  pendingTap = false;
-  x0 = pendingGStartX;
-  y0 = pendingGStartY;
-  x1 = pendingGEndX;
-  y1 = pendingGEndY;
+  if (gestureQHead == gestureQTail) return false;
+  const QueuedGesture& q = gestureQ[gestureQHead];
+  gesture = q.gesture;
+  x0 = q.x0;
+  y0 = q.y0;
+  x1 = q.x1;
+  y1 = q.y1;
+  gestureQHead = (gestureQHead + 1) % GESTURE_Q_CAP;
   return true;
 }

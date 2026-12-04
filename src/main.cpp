@@ -43,6 +43,7 @@ HalGPIO gGpio;
 GfxRenderer gRenderer(gDisplay);
 
 static AppScreen lastDrawnScreen = AppScreen::HOME;
+static bool oskOverlayReady = false;
 static unsigned long lastGyroPollMs = 0;
 static Orientation gyroCandidate = Orientation::PORTRAIT;
 static int gyroHits = 0;
@@ -85,6 +86,7 @@ void applyOrientation(Orientation o) {
     case Orientation::LANDSCAPE_CCW: gRenderer.setOrientation(GfxRenderer::LandscapeCounterClockwise); break;
   }
   gGpio.setUiOrientation((uint8_t)o);
+  oskOverlayReady = false;
   gForceFullRefresh = true;
   gScreenDirty = true;
 }
@@ -211,19 +213,34 @@ static void dispatchTap(int x, int y) {
 }
 
 static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int y1) {
-  (void)x0; (void)y0;
   screensaverNoteActivity();
   if (screensaverIsActive()) {
     screensaverWake();
     return;
   }
   if (g == HalGPIO::TouchGesture::TAP) {
-    dispatchTap(x1, y1);
+    // Use initial touch-down point (x0, y0) rather than lift-off (x1, y1)
+    // to eliminate finger-roll offset on narrow Portrait keyboard keys.
+    dispatchTap(x0, y0);
     return;
   }
-  // While OSK modal is open, treat swipes as normal taps or ignore accidental swipes
+  // While OSK modal is open:
+  // - Only close on a deliberate long downward swipe starting above the keys.
+  // - Treat any other slight drag starting inside the OSK as a key tap at (x0, y0)
+  //   so fast thumb typing never drops keys or accidentally dismisses the modal.
   if (gTextInput.isOpen()) {
-    if (g == HalGPIO::TouchGesture::SWIPE_DOWN) gTextInput.close();
+    const int sh = gRenderer.getScreenHeight();
+    const int modalTop = gTextInput.getModalTop(sh);
+    const int kbTop = gTextInput.getKbTop(sh);
+    const int dy = y1 - y0;
+    const int adx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    if (g == HalGPIO::TouchGesture::SWIPE_DOWN && y0 < kbTop && dy >= 130 && dy >= adx * 2) {
+      gTextInput.cancelAndClose();
+      return;
+    }
+    if (y0 >= modalTop) {
+      gTextInput.handleTap(gRenderer, x0, y0);
+    }
     return;
   }
   // Quick Settings overlay gesture handling
@@ -315,7 +332,17 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
 }
 
 static void renderCurrentScreen() {
+  // Fast path: when OSK is already on-screen and nothing underneath changed,
+  // redraw ONLY the OSK modal over the existing framebuffer (saves full app re-render!).
+  if (gTextInput.isOpen() && oskOverlayReady && !gForceFullRefresh &&
+      gScreen == lastDrawnScreen && !quickSettingsIsOpen() && !voiceNoteOverlayActive()) {
+    gTextInput.draw(gRenderer);
+    gRenderer.beginRefresh(HalDisplay::FAST_REFRESH);
+    return;
+  }
+
   if (gScreen != lastDrawnScreen) {
+    oskOverlayReady = false;
     if (gScreen == AppScreen::WIFI && wifiMgrIsEnabled()) wifiMgrStartScan();
     if (gScreen == AppScreen::BLUETOOTH && bleIsEnabled() && !bleIsConnected() && !bleIsAutoRetrying()) {
       bleKbdStartScan();
@@ -361,6 +388,9 @@ static void renderCurrentScreen() {
 
   if (gTextInput.isOpen()) {
     gTextInput.draw(gRenderer);
+    oskOverlayReady = true;
+  } else {
+    oskOverlayReady = false;
   }
 
   if (gForceFullRefresh) {
@@ -429,7 +459,7 @@ static void pollPhysicalButtons() {
 
   HalGPIO::TouchGesture gest = HalGPIO::TouchGesture::NONE;
   int gx0 = 0, gy0 = 0, gx1 = 0, gy1 = 0;
-  if (gGpio.consumeGesture(gest, gx0, gy0, gx1, gy1)) {
+  while (gGpio.consumeGesture(gest, gx0, gy0, gx1, gy1)) {
     dispatchGesture(gest, gx0, gy0, gx1, gy1);
   }
 
@@ -752,6 +782,17 @@ static void pollSerialCommands() {
         else if (dst == "QUICK") { gScreen = AppScreen::HOME; quickSettingsOpen(); }
         gScreenDirty = true;
         Serial.printf("[CMD] NAV=%s\n", dst.c_str());
+      } else if (serialCmdBuf == "OSK_OPEN") {
+        gTextInput.open("Message", "Hello", false, [](const std::string& s) {
+          Serial.printf("[CMD] OSK_SUBMIT len=%u\n", (unsigned)s.size());
+        });
+        Serial.println("[CMD] OSK_OPEN triggered");
+      } else if (serialCmdBuf.startsWith("OSK_TAP ")) {
+        int tx = 0, ty = 0;
+        if (sscanf(serialCmdBuf.c_str() + 8, "%d %d", &tx, &ty) == 2) {
+          gTextInput.handleTap(gRenderer, tx, ty);
+          Serial.printf("[CMD] OSK_TAP %d %d\n", tx, ty);
+        }
       } else if (serialCmdBuf == "FB_DUMP") {
         if (gScreenDirty) {
           gScreenDirty = false;
@@ -988,6 +1029,8 @@ void loop() {
     }
   }
 
+  gTextInput.loop(gRenderer.isRefreshing());
+
   if (gRenderer.isRefreshing()) {
     gRenderer.pollRefresh();
   } else if (gScreenDirty) {
@@ -995,7 +1038,7 @@ void loop() {
     renderCurrentScreen();
   }
 
-  delay(otaServerIsReceiving() ? 1 : 10);
+  delay((otaServerIsReceiving() || gTextInput.isOpen() || gRenderer.isRefreshing()) ? 2 : 10);
 }
 
 static void prodigyMainTask(void*) {
