@@ -7,6 +7,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -21,6 +22,10 @@ struct ScannedAp {
 static std::vector<ScannedAp> apList;
 static int apSel = 0;
 static bool scanning = false;
+static unsigned long scanStartMs = 0;
+static bool scanPausedAutoReconnect = false;
+static uint8_t scanRetriesLeft = 0;
+static unsigned long scanRetryAtMs = 0;
 static bool connecting = false;
 static unsigned long connectStartMs = 0;
 static std::string pendingSsid;
@@ -61,8 +66,17 @@ static void beginConnect(const std::string& ssid, const std::string& pass) {
     gConfig.wifiEnabled = true;
     storageSaveConfig(gConfig);
     WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
   }
+  // Stop any active scan before connecting so esp_wifi does not reject STA connect
+  if (scanning || scanRetryAtMs != 0) {
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    scanning = false;
+    scanRetryAtMs = 0;
+    scanRetriesLeft = 0;
+  }
+  scanPausedAutoReconnect = false;
+  WiFi.setAutoReconnect(true);
   pendingSsid = ssid;
   pendingPass = pass;
   connecting = true;
@@ -114,7 +128,11 @@ void wifiMgrSetEnabled(bool en) {
   if (!en) {
     Serial.println("[WIFI] Turning Wi-Fi OFF...");
     tailscaleNotifyWifiOff();
+    esp_wifi_scan_stop();
     scanning = false;
+    scanRetryAtMs = 0;
+    scanRetriesLeft = 0;
+    scanPausedAutoReconnect = false;
     connecting = false;
     apList.clear();
     WiFi.scanDelete();
@@ -136,24 +154,91 @@ bool wifiMgrIsConnected() {
   return gConfig.wifiEnabled && (WiFi.status() == WL_CONNECTED);
 }
 
+static int startScanAttempt() {
+  if ((WiFi.getMode() & WIFI_MODE_STA) == 0) {
+    WiFi.mode(WIFI_STA);
+  }
+
+  // Stop any lingering IDF scan and clear stale Arduino scan bits
+  esp_wifi_scan_stop();
+  WiFi.scanDelete();
+
+  // ESP32-S3 rejects esp_wifi_scan_start() with ESP_ERR_WIFI_STATE while STA is
+  // executing a background connect/auto-reconnect search scan (can last 3-4s when
+  // the saved AP is out of range). When NOT connected, a fast stop+start resets
+  // only the Wi-Fi MAC state machine to clean idle STA_STARTED in ~60ms so the
+  // scan starts immediately on attempt #1 without disturbing any active link!
+  const bool wasConnected = (WiFi.status() == WL_CONNECTED);
+  if (!wasConnected && !scanPausedAutoReconnect) {
+    WiFi.setAutoReconnect(false);
+    connecting = false;
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+    delay(20);
+    esp_wifi_start();
+    delay(40);
+    scanPausedAutoReconnect = true;
+  }
+
+  // 120ms max per channel (~1.6s total) for fast, reliable 2.4GHz AP discovery
+  int16_t rc = WiFi.scanNetworks(true, false, false, 120);
+  Serial.printf("[WIFI] scan start rc=%d connected=%d retriesLeft=%u\n",
+                (int)rc, wasConnected ? 1 : 0, (unsigned)scanRetriesLeft);
+  return rc;
+}
+
 void wifiMgrStartScan() {
   if (!gConfig.wifiEnabled) {
     statusLine = "Wi-Fi OFF - tap 'Wi-Fi ON' first";
     gScreenDirty = true;
     return;
   }
-  if (scanning) return;
-  scanning = true;
+  if ((scanning && (millis() - scanStartMs) < 10000) || scanRetryAtMs != 0) return;
+
+  scanRetryAtMs = 0;
+  scanRetriesLeft = 8;  // Up to ~2.8s non-blocking wait for any in-flight STA connect scan to finish
   statusLine = "Scanning 2.4GHz APs...";
-  WiFi.scanDelete();
-  WiFi.scanNetworks(true, false, false, 250);
+
+  int rc = startScanAttempt();
+  if (rc == WIFI_SCAN_RUNNING || rc >= 0) {
+    scanning = true;
+    scanStartMs = millis();
+  } else {
+    scanning = false;
+    scanRetryAtMs = millis() + 350;
+  }
   gScreenDirty = true;
 }
 
 void wifiMgrLoop() {
   if (!gConfig.wifiEnabled) return;
+
+  // Execute deferred non-blocking scan retry if scheduled
+  if (scanRetryAtMs != 0 && (long)(millis() - scanRetryAtMs) >= 0) {
+    scanRetryAtMs = 0;
+    int rc = startScanAttempt();
+    if (rc == WIFI_SCAN_RUNNING || rc >= 0) {
+      scanning = true;
+      scanStartMs = millis();
+      statusLine = "Scanning 2.4GHz APs...";
+    } else if (scanRetriesLeft > 0) {
+      scanRetriesLeft--;
+      scanRetryAtMs = millis() + 350;
+    } else {
+      scanning = false;
+      statusLine = "Scan failed - tap Scan to retry";
+      Serial.println("[WIFI] Scan failed after all retries");
+      if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+    }
+  }
+
   if (scanning) {
     int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING && (millis() - scanStartMs) > 10000) {
+      esp_wifi_scan_stop();
+      WiFi.scanDelete();
+      n = WIFI_SCAN_FAILED;
+    }
     if (n >= 0) {
       apList.clear();
       for (int i = 0; i < n; i++) {
@@ -189,12 +274,29 @@ void wifiMgrLoop() {
       char buf[48];
       snprintf(buf, sizeof(buf), "Found %d networks", (int)apList.size());
       statusLine = buf;
+      Serial.printf("[WIFI] Scan done: %d unique APs (raw=%d)\n", (int)apList.size(), n);
       if (gScreen == AppScreen::WIFI) gScreenDirty = true;
     } else if (n == WIFI_SCAN_FAILED) {
+      WiFi.scanDelete();
       scanning = false;
-      statusLine = "Scan failed";
-      if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      if (scanRetriesLeft > 0) {
+        scanRetriesLeft--;
+        scanRetryAtMs = millis() + 350;
+        Serial.println("[WIFI] Scan failed once -> auto-retrying...");
+      } else {
+        statusLine = "Scan failed - tap Scan to retry";
+        Serial.println("[WIFI] Scan failed after retry");
+        if (gScreen == AppScreen::WIFI) gScreenDirty = true;
+      }
     }
+  }
+
+  // When user leaves Wi-Fi Manager without picking an AP, resume saved auto-reconnect
+  if (scanPausedAutoReconnect && !scanning && scanRetryAtMs == 0 &&
+      !connecting && gScreen != AppScreen::WIFI && WiFi.status() != WL_CONNECTED) {
+    scanPausedAutoReconnect = false;
+    WiFi.setAutoReconnect(true);
+    autoConnectSavedWifi();
   }
 
   if (connecting) {
@@ -249,6 +351,8 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
   char topInfo[96];
   if (!gConfig.wifiEnabled) {
     snprintf(topInfo, sizeof(topInfo), "Wi-Fi is OFF (Radio disabled)");
+  } else if (scanning || scanRetryAtMs != 0) {
+    snprintf(topInfo, sizeof(topInfo), "Scanning 2.4GHz APs...");
   } else if (WiFi.status() == WL_CONNECTED) {
     snprintf(topInfo, sizeof(topInfo), "Connected: %s (%s)",
              WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
@@ -271,7 +375,7 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
     uiText(r, FONT_SMALL, 16, listTop + 48, "Tap 'Wi-Fi ON' below to enable Wi-Fi & Tailscale.", sw - 32, tc);
   } else if (apList.empty()) {
     uiText(r, FONT_UI, 16, listTop + 20,
-           scanning ? "Scanning nearby Wi-Fi networks..." : "Tap 'Scan' to find Wi-Fi networks.",
+           (scanning || scanRetryAtMs != 0) ? "Scanning nearby Wi-Fi networks..." : "Tap 'Scan' to find Wi-Fi networks.",
            sw - 32, tc);
   } else {
     int startIdx = (apSel >= maxVis) ? (apSel - maxVis + 1) : 0;
