@@ -295,15 +295,18 @@ void handleSdAppsTap(GfxRenderer& r, int x, int y) {
   int totalItems = BUILTIN_APP_COUNT + (int)sdApps.size();
   int startIdx = (sdAppSel >= maxVis) ? (sdAppSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int idx = startIdx + (y - listTop) / lineH;
-    if (idx >= 0 && idx < totalItems) {
-      sdAppSel = idx;
-      if (idx == 0) {
-        // Direct tap on built-in Sudoku launches immediately
-        extern HalGPIO gGpio;
-        launchSelectedSdApp(r, gGpio);
-      } else {
-        gScreenDirty = true;
+    int row = (y - listTop) / lineH;
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      if (idx >= 0 && idx < totalItems) {
+        sdAppSel = idx;
+        if (idx == 0) {
+          // Direct tap on built-in Sudoku launches immediately
+          extern HalGPIO gGpio;
+          launchSelectedSdApp(r, gGpio);
+        } else {
+          gScreenDirty = true;
+        }
       }
     }
   }

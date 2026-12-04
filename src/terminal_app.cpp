@@ -976,7 +976,7 @@ void drawTerminalSessionScreen(GfxRenderer& r, HalGPIO& gpio) {
   }
   xSemaphoreGive(termMutex);
 
-  uiDrawBottomBar(r, "Ctrl+C", "Type Cmd", "Tab/Esc", "Close");
+  uiDrawBottomBar(r, "Ctrl+C", "Type Cmd", "Tab", "Close");
 }
 
 void handleTerminalSessionTap(GfxRenderer& r, int x, int y) {
@@ -1012,13 +1012,6 @@ void handleTerminalSessionTap(GfxRenderer& r, int x, int y) {
 
 void handleTerminalSessionKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
-  if (!sessionRunning) {
-    if (ev.hidCode == HID_KEY_ESCAPE) {
-      gScreen = AppScreen::TERMINAL_LIST;
-      gScreenDirty = true;
-    }
-    return;
-  }
 
   if (ev.hidCode == HID_KEY_PGUP) {
     xSemaphoreTake(termMutex, portMAX_DELAY);
@@ -1032,6 +1025,14 @@ void handleTerminalSessionKey(const KeyEvent& ev) {
     scrollOffset = (scrollOffset > 10) ? (scrollOffset - 10) : 0;
     xSemaphoreGive(termMutex);
     gScreenDirty = true;
+    return;
+  }
+
+  if (!sessionRunning) {
+    if (ev.hidCode == HID_KEY_ESCAPE) {
+      gScreen = AppScreen::TERMINAL_LIST;
+      gScreenDirty = true;
+    }
     return;
   }
 

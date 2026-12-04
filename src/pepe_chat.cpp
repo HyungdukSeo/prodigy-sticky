@@ -98,6 +98,7 @@ static std::string draftText;
 static bool draftKoreanMode = false;
 static HangulIme draftIme;
 static int chatScrollLines = 0;  // 0 = pinned to bottom
+static int lastInfoBarH = 24;
 static int roomListSel = 0;
 
 struct ParsedPepeUrl {
@@ -1092,6 +1093,7 @@ void drawPepeChatScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
   const int infoBarH = draftLines.empty() ? 24 : ((int)draftLines.size() * 20 + 8);
+  lastInfoBarH = infoBarH;
   bottomY -= infoBarH;
 
   bool hasDecisionCard = apprSnap.active || !planSnap.empty();
@@ -1313,8 +1315,8 @@ void handlePepeChatTap(GfxRenderer& r, int x, int y) {
     return;
   }
 
-  // Tap info/draft bar -> Open OSK to edit or compose
-  if (y >= r.getScreenHeight() - BOTTOM_BAR_H - 68 && y < r.getScreenHeight() - BOTTOM_BAR_H) {
+  // Tap info/draft bar -> Open OSK to edit or compose (exact cached height so Approval card isn't shadowed)
+  if (y >= r.getScreenHeight() - BOTTOM_BAR_H - lastInfoBarH && y < r.getScreenHeight() - BOTTOM_BAR_H) {
     openSendInput();
     return;
   }
@@ -1366,12 +1368,12 @@ void handlePepeChatKey(const KeyEvent& ev) {
     return;
   }
 
-  if (ev.hidCode == HID_KEY_PGUP || (ev.hidCode == HID_KEY_UP && !hasDraft)) {
+  if (ev.hidCode == HID_KEY_PGUP || ev.hidCode == HID_KEY_UP) {
     chatScrollLines += 8;
     gScreenDirty = true;
     return;
   }
-  if (ev.hidCode == HID_KEY_PGDN || (ev.hidCode == HID_KEY_DOWN && !hasDraft)) {
+  if (ev.hidCode == HID_KEY_PGDN || ev.hidCode == HID_KEY_DOWN) {
     chatScrollLines = (chatScrollLines > 8) ? (chatScrollLines - 8) : 0;
     gScreenDirty = true;
     return;
@@ -1537,13 +1539,16 @@ void handlePepeRoomsTap(GfxRenderer& r, int x, int y) {
   int startIdx = (roomListSel >= maxVis) ? (roomListSel - maxVis + 1) : 0;
 
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int idx = startIdx + (y - listTop) / lineH;
-    xSemaphoreTake(pepeMutex, portMAX_DELAY);
-    int cnt = (int)rooms.size();
-    xSemaphoreGive(pepeMutex);
-    if (idx >= 0 && idx < cnt) {
-      roomListSel = idx;
-      selectRoomByIndex(idx);
+    int row = (y - listTop) / lineH;
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      xSemaphoreTake(pepeMutex, portMAX_DELAY);
+      int cnt = (int)rooms.size();
+      xSemaphoreGive(pepeMutex);
+      if (idx >= 0 && idx < cnt) {
+        roomListSel = idx;
+        selectRoomByIndex(idx);
+      }
     }
   }
 }

@@ -99,6 +99,13 @@ static void dispatchKey(const KeyEvent& ev) {
     handleQuickSettingsKey(ev);
     return;
   }
+  if (voiceNoteOverlayActive()) {
+    if (ev.pressed) {
+      if (ev.hidCode == HID_KEY_ESCAPE) voiceNoteCancel();
+      else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == ' ') voiceNoteStopAndTranscribe();
+    }
+    return;
+  }
   switch (gScreen) {
     case AppScreen::HOME:             handleHomeKey(ev); break;
     case AppScreen::TERMINAL_LIST:    handleTerminalListKey(ev); break;
@@ -123,7 +130,13 @@ static void dispatchKey(const KeyEvent& ev) {
 }
 
 static void goHomeClean() {
-  if (gScreen == AppScreen::NOTES_EDIT) {
+  if (gScreen == AppScreen::VOICE_NOTE && voiceNoteIsBusy()) {
+    if (voiceNoteIsRecording()) voiceNoteCancel();
+    else return;  // Keep screen until active STT finishes
+  }
+  if (gScreen == AppScreen::TERMINAL_SESSION) {
+    terminalDisconnect();
+  } else if (gScreen == AppScreen::NOTES_EDIT) {
     notesSaveAndClose();
   } else if (gScreen == AppScreen::SUDOKU) {
     sudokuSave();
@@ -216,6 +229,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
     }
     return;
   }
+  if (voiceNoteOverlayActive()) {
+    return;  // Swallow swipes while inline voice recording/transcribing popup is active
+  }
 
   // Global Sticky OS edge gestures:
   // 1) Swipe down from top status bar -> Quick Settings overlay
@@ -296,8 +312,10 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
 
 static void renderCurrentScreen() {
   if (gScreen != lastDrawnScreen) {
-    if (gScreen == AppScreen::WIFI) wifiMgrStartScan();
-    if (gScreen == AppScreen::BLUETOOTH) bleKbdStartScan();
+    if (gScreen == AppScreen::WIFI && wifiMgrIsEnabled()) wifiMgrStartScan();
+    if (gScreen == AppScreen::BLUETOOTH && bleIsEnabled() && !bleIsConnected() && !bleIsAutoRetrying()) {
+      bleKbdStartScan();
+    }
     if (gScreen == AppScreen::SD_APPS) sdLauncherRefreshList();
     if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
     if (gScreen == AppScreen::BUS_ARRIVAL) busOnEnter();

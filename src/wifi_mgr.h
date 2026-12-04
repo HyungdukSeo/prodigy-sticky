@@ -6,6 +6,8 @@
 
 void wifiMgrBegin();
 void wifiMgrLoop();
+bool wifiMgrIsEnabled();
+void wifiMgrSetEnabled(bool en);
 bool wifiMgrIsConnected();
 void wifiMgrStartScan();
 

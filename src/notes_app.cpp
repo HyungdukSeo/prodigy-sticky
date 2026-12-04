@@ -327,13 +327,16 @@ void handleNotesListTap(GfxRenderer& r, int x, int y) {
   if (maxVis < 1) maxVis = 1;
   int startIdx = (noteListSel >= maxVis) ? (noteListSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int idx = startIdx + (y - listTop) / lineH;
-    if (idx >= 0 && idx < (int)noteList.size()) {
-      if (idx == noteListSel) {
-        openNoteForEdit(noteList[idx].filename, false);
-      } else {
-        noteListSel = idx;
-        gScreenDirty = true;
+    int row = (y - listTop) / lineH;
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      if (idx >= 0 && idx < (int)noteList.size()) {
+        if (idx == noteListSel) {
+          openNoteForEdit(noteList[idx].filename, false);
+        } else {
+          noteListSel = idx;
+          gScreenDirty = true;
+        }
       }
     }
   }
@@ -551,13 +554,17 @@ void handleNotesEditTap(GfxRenderer& r, int x, int y) {
   // Check if user tapped a checklist row to toggle [ ] <-> [x]
   const int topY = STATUS_BAR_H + 6;
   const int lineH = 21;
+  int maxRows = (r.getScreenHeight() - BOTTOM_BAR_H - 22 - topY) / lineH;
+  if (maxRows < 1) maxRows = 1;
   if (y >= topY && y < r.getScreenHeight() - BOTTOM_BAR_H - 22) {
     int row = (y - topY) / lineH;
-    int visIdx = cachedStartVis + row;
-    if (visIdx >= 0 && visIdx < (int)cachedVisLines.size()) {
-      if (toggleChecklistAtLine(cachedVisLines[visIdx].logicalLineIdx)) {
-        gScreenDirty = true;
-        return;
+    if (row >= 0 && row < maxRows) {
+      int visIdx = cachedStartVis + row;
+      if (visIdx >= 0 && visIdx < (int)cachedVisLines.size()) {
+        if (toggleChecklistAtLine(cachedVisLines[visIdx].logicalLineIdx)) {
+          gScreenDirty = true;
+          return;
+        }
       }
     }
     // Otherwise tap top/bottom to scroll

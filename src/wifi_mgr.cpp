@@ -3,6 +3,7 @@
 #include "osk.h"
 #include "storage_mgr.h"
 #include "rtc_clock.h"
+#include "tailscale_mgr.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -56,6 +57,12 @@ static void saveWifiCred(const char* ssid, const char* pass) {
 }
 
 static void beginConnect(const std::string& ssid, const std::string& pass) {
+  if (!gConfig.wifiEnabled) {
+    gConfig.wifiEnabled = true;
+    storageSaveConfig(gConfig);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+  }
   pendingSsid = ssid;
   pendingPass = pass;
   connecting = true;
@@ -66,11 +73,7 @@ static void beginConnect(const std::string& ssid, const std::string& pass) {
   gScreenDirty = true;
 }
 
-void wifiMgrBegin() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-
-  // Auto-connect to last used saved Wi-Fi on boot
+static void autoConnectSavedWifi() {
   if (gConfig.lastWifiSsid[0]) {
     if (const WifiProfile* wp = findSavedWifi(gConfig.lastWifiSsid)) {
       Serial.printf("[WIFI] Auto-connecting to %s\n", wp->ssid);
@@ -83,11 +86,62 @@ void wifiMgrBegin() {
   }
 }
 
+void wifiMgrBegin() {
+  if (!gConfig.wifiEnabled) {
+    WiFi.mode(WIFI_OFF);
+    statusLine = "Wi-Fi OFF";
+    Serial.println("[WIFI] Booted with Wi-Fi OFF");
+    return;
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  autoConnectSavedWifi();
+}
+
+bool wifiMgrIsEnabled() {
+  return gConfig.wifiEnabled;
+}
+
+void wifiMgrSetEnabled(bool en) {
+  if (gConfig.wifiEnabled == en) {
+    if (!en) statusLine = "Wi-Fi OFF";
+    gScreenDirty = true;
+    return;
+  }
+  gConfig.wifiEnabled = en;
+  storageSaveConfig(gConfig);
+
+  if (!en) {
+    Serial.println("[WIFI] Turning Wi-Fi OFF...");
+    tailscaleNotifyWifiOff();
+    scanning = false;
+    connecting = false;
+    apList.clear();
+    WiFi.scanDelete();
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    statusLine = "Wi-Fi OFF";
+  } else {
+    Serial.println("[WIFI] Turning Wi-Fi ON...");
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    statusLine = "Wi-Fi ON";
+    autoConnectSavedWifi();
+  }
+  gScreenDirty = true;
+}
+
 bool wifiMgrIsConnected() {
-  return WiFi.status() == WL_CONNECTED;
+  return gConfig.wifiEnabled && (WiFi.status() == WL_CONNECTED);
 }
 
 void wifiMgrStartScan() {
+  if (!gConfig.wifiEnabled) {
+    statusLine = "Wi-Fi OFF - tap 'Wi-Fi ON' first";
+    gScreenDirty = true;
+    return;
+  }
   if (scanning) return;
   scanning = true;
   statusLine = "Scanning 2.4GHz APs...";
@@ -97,6 +151,7 @@ void wifiMgrStartScan() {
 }
 
 void wifiMgrLoop() {
+  if (!gConfig.wifiEnabled) return;
   if (scanning) {
     int n = WiFi.scanComplete();
     if (n >= 0) {
@@ -190,23 +245,31 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
   uiDrawStatusBar(r, gpio, "Wi-Fi Manager");
 
-  // Status banner
+  // Status banner + [+Manual] pill when Wi-Fi ON
   char topInfo[96];
-  if (WiFi.status() == WL_CONNECTED) {
+  if (!gConfig.wifiEnabled) {
+    snprintf(topInfo, sizeof(topInfo), "Wi-Fi is OFF (Radio disabled)");
+  } else if (WiFi.status() == WL_CONNECTED) {
     snprintf(topInfo, sizeof(topInfo), "Connected: %s (%s)",
              WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
   } else {
     snprintf(topInfo, sizeof(topInfo), "%s", statusLine.c_str());
   }
-  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, topInfo, sw - 20, tc);
-  uiLine(r, 6, STATUS_BAR_H + 30, sw - 6, STATUS_BAR_H + 30, tc);
+  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, topInfo, gConfig.wifiEnabled ? (sw - 108) : (sw - 20), tc);
+  if (gConfig.wifiEnabled) {
+    uiButton(r, sw - 92, STATUS_BAR_H + 4, 84, 24, "+Manual", false);
+  }
+  uiLine(r, 6, STATUS_BAR_H + 32, sw - 6, STATUS_BAR_H + 32, tc);
 
   const int listTop = STATUS_BAR_H + 36;
   const int lineH = 34;
   int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
 
-  if (apList.empty()) {
+  if (!gConfig.wifiEnabled) {
+    uiText(r, FONT_UI, 16, listTop + 20, "Wi-Fi is turned OFF.", sw - 32, tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_SMALL, 16, listTop + 48, "Tap 'Wi-Fi ON' below to enable Wi-Fi & Tailscale.", sw - 32, tc);
+  } else if (apList.empty()) {
     uiText(r, FONT_UI, 16, listTop + 20,
            scanning ? "Scanning nearby Wi-Fi networks..." : "Tap 'Scan' to find Wi-Fi networks.",
            sw - 32, tc);
@@ -232,24 +295,43 @@ void drawWifiScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Scan", "Manual", "Back", "Connect");
+  if (gConfig.wifiEnabled) {
+    uiDrawBottomBar(r, "Wi-Fi OFF", "Scan", "Back", "Connect");
+  } else {
+    uiDrawBottomBar(r, "Wi-Fi ON", "", "Back", "");
+  }
 }
 
 void handleWifiTap(GfxRenderer& r, int x, int y) {
   int bar = uiHitBottomBar(r, x, y);
   if (bar >= 0) {
-    if (bar == 0) { wifiMgrStartScan(); }
-    else if (bar == 1) {
-      gTextInput.open("Enter Wi-Fi SSID", "", false, [](const std::string& ssid) {
-        if (ssid.empty()) return;
-        gTextInput.open(("Password for " + ssid).c_str(), "", true, [ssid](const std::string& pw) {
-          beginConnect(ssid, pw);
-        });
-      });
-    } else if (bar == 2) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
-    else if (bar == 3) { selectAp(apSel); }
+    if (bar == 0) {
+      wifiMgrSetEnabled(!gConfig.wifiEnabled);
+      if (gConfig.wifiEnabled && !connecting && apList.empty()) wifiMgrStartScan();
+    } else if (bar == 1 && gConfig.wifiEnabled) {
+      wifiMgrStartScan();
+    } else if (bar == 2) {
+      gScreen = AppScreen::SETTINGS;
+      gScreenDirty = true;
+    } else if (bar == 3 && gConfig.wifiEnabled) {
+      if (apList.empty()) wifiMgrStartScan();
+      else selectAp(apSel);
+    }
     return;
   }
+
+  // Top-right [+Manual] pill when Wi-Fi ON
+  if (gConfig.wifiEnabled && y >= STATUS_BAR_H && y < STATUS_BAR_H + 34 && x >= r.getScreenWidth() - 100) {
+    gTextInput.open("Enter Wi-Fi SSID", "", false, [](const std::string& ssid) {
+      if (ssid.empty()) return;
+      gTextInput.open(("Password for " + ssid).c_str(), "", true, [ssid](const std::string& pw) {
+        beginConnect(ssid, pw);
+      });
+    });
+    return;
+  }
+
+  if (!gConfig.wifiEnabled) return;
 
   const int listTop = STATUS_BAR_H + 36;
   const int lineH = 34;
@@ -258,10 +340,12 @@ void handleWifiTap(GfxRenderer& r, int x, int y) {
   int startIdx = (apSel >= maxVis) ? (apSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
     int row = (y - listTop) / lineH;
-    int idx = startIdx + row;
-    if (idx >= 0 && idx < (int)apList.size()) {
-      apSel = idx;
-      selectAp(idx);
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      if (idx >= 0 && idx < (int)apList.size()) {
+        apSel = idx;
+        selectAp(idx);
+      }
     }
   }
 }
@@ -269,7 +353,12 @@ void handleWifiTap(GfxRenderer& r, int x, int y) {
 void handleWifiKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
   if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_UP && !apList.empty()) {
+  else if (!gConfig.wifiEnabled) {
+    if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
+      wifiMgrSetEnabled(true);
+      if (!connecting) wifiMgrStartScan();
+    }
+  } else if (ev.hidCode == HID_KEY_UP && !apList.empty()) {
     apSel = (apSel + (int)apList.size() - 1) % (int)apList.size();
     gScreenDirty = true;
   } else if (ev.hidCode == HID_KEY_DOWN && !apList.empty()) {

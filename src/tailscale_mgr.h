@@ -12,6 +12,7 @@ bool tailscaleIsConnected();
 const char* tailscaleStatusShort();
 void tailscaleStart();
 void tailscaleStop();
+void tailscaleNotifyWifiOff();
 
 // Select or clear Tailscale Exit Node (peerIpStr = "100.x.y.z" or "" to disable)
 void tailscaleSetExitNode(const char* peerIpStr);

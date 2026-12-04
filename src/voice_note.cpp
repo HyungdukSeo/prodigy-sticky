@@ -1183,7 +1183,7 @@ void handleVoiceNoteTap(GfxRenderer& r, int x, int y) {
 
   if (bar == 0) {
     voiceNoteStartRecording(false);
-  } else if (bar == 1) {
+  } else if (bar == 1 && wavBuf && wavPcmBytes > 1000) {
     voiceNoteRetryTranscribe();
   } else if (bar == 2) {
     gScreen = prevScreen;
@@ -1227,5 +1227,6 @@ void handleVoiceNoteKey(const KeyEvent& ev) {
     fn = vSavedFilename;
     if (voiceMutex) xSemaphoreGive(voiceMutex);
     if (!fn.empty()) notesOpenFile(fn);
+    else voiceNoteStartRecording(false);
   }
 }

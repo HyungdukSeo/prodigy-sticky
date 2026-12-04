@@ -6,8 +6,12 @@
 
 void bleKbdBegin();
 void bleKbdLoop();
+bool bleIsEnabled();
+void bleSetEnabled(bool en);
 bool bleIsConnected();
-void bleKbdStartScan();
+bool bleIsAutoRetrying();
+void bleKbdStartScan(bool forceRestart = false);
+void bleKbdDisconnect();
 bool bleKbdPopEvent(KeyEvent& out);
 
 void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio);

@@ -80,6 +80,10 @@ struct ProdigyConfig {
   uint8_t screensaverStyle = 0;    // 0=Clock+Info, 1=SD Photos, 2=Minimal Clock
   bool batteryAutoSleep = true;    // true: USB=Desk Clock, Battery=Deep Sleep Cover
 
+  // Radio power toggles
+  bool wifiEnabled = true;
+  bool bleEnabled = true;
+
   // Wi-Fi
   std::vector<WifiProfile> wifiList;
   char lastWifiSsid[33] = "";

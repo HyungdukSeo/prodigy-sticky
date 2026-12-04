@@ -180,6 +180,11 @@ bool storageLoadConfig(ProdigyConfig& cfg) {
   const cJSON* batSleep = cJSON_GetObjectItemCaseSensitive(root, "batteryAutoSleep");
   if (cJSON_IsBool(batSleep)) cfg.batteryAutoSleep = cJSON_IsTrue(batSleep);
 
+  const cJSON* wfEn = cJSON_GetObjectItemCaseSensitive(root, "wifiEnabled");
+  if (cJSON_IsBool(wfEn)) cfg.wifiEnabled = cJSON_IsTrue(wfEn);
+  const cJSON* btEn = cJSON_GetObjectItemCaseSensitive(root, "bleEnabled");
+  if (cJSON_IsBool(btEn)) cfg.bleEnabled = cJSON_IsTrue(btEn);
+
   copyStr(cfg.lastWifiSsid, sizeof(cfg.lastWifiSsid), root, "lastWifiSsid");
   copyStr(cfg.tailscaleAuthKey, sizeof(cfg.tailscaleAuthKey), root, "tailscaleAuthKey");
   copyStr(cfg.tailscaleHostname, sizeof(cfg.tailscaleHostname), root, "tailscaleHostname", "prodigy-sticky");
@@ -233,6 +238,8 @@ bool storageSaveConfig(const ProdigyConfig& cfg) {
   cJSON_AddNumberToObject(root, "screensaverMin", cfg.screensaverMin);
   cJSON_AddNumberToObject(root, "screensaverStyle", cfg.screensaverStyle);
   cJSON_AddBoolToObject(root, "batteryAutoSleep", cfg.batteryAutoSleep);
+  cJSON_AddBoolToObject(root, "wifiEnabled", cfg.wifiEnabled);
+  cJSON_AddBoolToObject(root, "bleEnabled", cfg.bleEnabled);
   cJSON_AddStringToObject(root, "lastWifiSsid", cfg.lastWifiSsid);
   cJSON_AddStringToObject(root, "tailscaleAuthKey", cfg.tailscaleAuthKey);
   cJSON_AddStringToObject(root, "tailscaleHostname", cfg.tailscaleHostname);

@@ -704,6 +704,10 @@ void handleBusArrivalTap(GfxRenderer& r, int x, int y) {
   // Tap stop header banner -> Nearby Stops
   if (y >= STATUS_BAR_H && y <= STATUS_BAR_H + 58) {
     gScreen = AppScreen::BUS_STOPS;
+    xSemaphoreTake(busMutex, portMAX_DELAY);
+    bool empty = nearbyStops.empty();
+    xSemaphoreGive(busMutex);
+    if (empty) enqueueBusReq(BusReqType::FIND_NEAREST);
     gScreenDirty = true;
     return;
   }
@@ -851,13 +855,16 @@ void handleBusStopsTap(GfxRenderer& r, int x, int y) {
   if (maxVis < 1) maxVis = 1;
   int startIdx = (stopSel >= maxVis) ? (stopSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int idx = startIdx + (y - listTop) / lineH;
-    xSemaphoreTake(busMutex, portMAX_DELAY);
-    int cnt = (int)nearbyStops.size();
-    xSemaphoreGive(busMutex);
-    if (idx >= 0 && idx < cnt) {
-      stopSel = idx;
-      pickStopAtIndex(idx);
+    int row = (y - listTop) / lineH;
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      xSemaphoreTake(busMutex, portMAX_DELAY);
+      int cnt = (int)nearbyStops.size();
+      xSemaphoreGive(busMutex);
+      if (idx >= 0 && idx < cnt) {
+        stopSel = idx;
+        pickStopAtIndex(idx);
+      }
     }
   }
 }

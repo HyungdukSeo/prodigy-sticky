@@ -120,8 +120,8 @@ std::string tailscaleGetExitNodeIp() {
 }
 
 void tailscaleStart() {
-  if (!wifiMgrIsConnected()) {
-    Serial.println("[TS] Wi-Fi not connected");
+  if (!wifiMgrIsEnabled() || !wifiMgrIsConnected()) {
+    Serial.println("[TS] Wi-Fi OFF or not connected");
     gScreenDirty = true;
     return;
   }
@@ -172,6 +172,26 @@ void tailscaleStop() {
   userStoppedTs = true;
   resetConfirmPending = false;
   exitNodeApplied = false;
+  if (mlHandle) {
+    microlink_stop(mlHandle);
+    microlink_destroy(mlHandle);
+    mlHandle = nullptr;
+  }
+  if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
+  lastState = ML_STATE_IDLE;
+  authUrlBuf[0] = '\0';
+  vpnIpStr[0] = '\0';
+  peerRows.clear();
+  if (tsMutex) xSemaphoreGive(tsMutex);
+  gScreenDirty = true;
+}
+
+void tailscaleNotifyWifiOff() {
+  // Tear down Tailscale cleanly without marking userStoppedTs=true so it resumes
+  // automatically when Wi-Fi is turned back ON (if tailscaleAutoConnect is enabled).
+  resetConfirmPending = false;
+  exitNodeApplied = false;
+  lastWifiConnected = false;
   if (mlHandle) {
     microlink_stop(mlHandle);
     microlink_destroy(mlHandle);
@@ -251,8 +271,16 @@ bool tailscaleEnsurePeer(const char* hostOrIp, std::string& outResolvedIp,
 }
 
 void tailscaleLoop() {
-  bool wifiNow = wifiMgrIsConnected();
+  bool wifiEn = wifiMgrIsEnabled();
+  bool wifiNow = wifiEn && wifiMgrIsConnected();
   unsigned long now = millis();
+
+  if (!wifiEn) {
+    if (mlHandle) tailscaleNotifyWifiOff();
+    lastWifiConnected = false;
+    return;
+  }
+
   if (wifiNow && !lastWifiConnected) {
     // Wi-Fi just came online -> allow Tailscale auto-connect after a brief DHCP/DNS settle
     wifiUpSinceMs = now;
@@ -427,7 +455,10 @@ void drawTailscaleScreen(GfxRenderer& r, HalGPIO& gpio) {
       uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, ry, lineH - 2), p.ip.c_str(), sel ? !tc : tc, EpdFontFamily::REGULAR, 130);
     }
   } else {
-    if (wifiMgrIsConnected()) {
+    if (!wifiMgrIsEnabled()) {
+      uiText(r, FONT_UI, 14, y + 12, "Wi-Fi is OFF. Enable Wi-Fi first.", sw - 28, tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, 14, y + 38, "Tailscale auto-connects only when Wi-Fi is ON.", sw - 28, tc);
+    } else if (wifiMgrIsConnected()) {
       uiText(r, FONT_UI, 14, y + 12, "Tap 'Start' to join Tailscale.", sw - 28, tc, EpdFontFamily::BOLD);
       uiText(r, FONT_SMALL, 14, y + 38, "No AuthKey? QR login URL appears automatically.", sw - 28, tc);
     } else {
@@ -457,6 +488,7 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
       } else {
         gTextInput.open("Tailscale Auth Key (blank=QR)", gConfig.tailscaleAuthKey, false, [](const std::string& v) {
           strncpy(gConfig.tailscaleAuthKey, v.c_str(), sizeof(gConfig.tailscaleAuthKey) - 1);
+          gConfig.tailscaleAuthKey[sizeof(gConfig.tailscaleAuthKey) - 1] = '\0';
           storageSaveConfig(gConfig);
         });
       }
@@ -496,13 +528,16 @@ void handleTailscaleTap(GfxRenderer& r, int x, int y) {
     if (maxVis < 1) maxVis = 1;
     int startIdx = (peerSel >= maxVis) ? (peerSel - maxVis + 1) : 0;
     if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-      int idx = startIdx + (y - listTop) / lineH;
-      if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
-      if (idx >= 0 && idx < (int)peerRows.size()) {
-        peerSel = idx;
+      int row = (y - listTop) / lineH;
+      if (row >= 0 && row < maxVis) {
+        int idx = startIdx + row;
+        if (tsMutex) xSemaphoreTake(tsMutex, portMAX_DELAY);
+        if (idx >= 0 && idx < (int)peerRows.size()) {
+          peerSel = idx;
+        }
+        if (tsMutex) xSemaphoreGive(tsMutex);
+        gScreenDirty = true;
       }
-      if (tsMutex) xSemaphoreGive(tsMutex);
-      gScreenDirty = true;
     }
   }
 }

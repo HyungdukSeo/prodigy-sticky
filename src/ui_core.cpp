@@ -8,6 +8,7 @@
 #include "bus_app.h"
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
+#include "ble_kbd.h"
 #include "ota_update.h"
 #include "screensaver.h"
 #include "voice_note.h"
@@ -148,12 +149,14 @@ void uiDrawStatusBar(GfxRenderer& r, HalGPIO& gpio, const char* pageTitle) {
   char hhmm[8];
   rtcFormatHHMM(hhmm, sizeof(hhmm));
   int bat = gpio.getBatteryPercentage();
-  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  bool wifiOk = wifiMgrIsConnected();
+  const char* wfTag = !wifiMgrIsEnabled() ? "-- " : (wifiOk ? "WF " : "wf ");
+  const char* btTag = bleIsConnected() ? "KB " : (bleIsEnabled() ? "bt " : "");
 
   snprintf(status, sizeof(status), "%s%s%s%s %d%%",
-           wifiOk ? "WF " : "-- ",
+           wfTag,
            tailscaleIsConnected() ? "TS " : "",
-           bleIsConnected() ? "KB " : "",
+           btTag,
            hhmm, bat);
 
   int rw = r.getTextWidth(FONT_SMALL, status);
@@ -463,11 +466,15 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
     char val[64] = "";
     switch (idx) {
       case 0:
-        if (WiFi.status() == WL_CONNECTED) snprintf(val, sizeof(val), "%s >", WiFi.SSID().c_str());
-        else strcpy(val, "Disconnected >");
+        if (!wifiMgrIsEnabled()) strcpy(val, "OFF >");
+        else if (WiFi.status() == WL_CONNECTED) snprintf(val, sizeof(val), "%s >", WiFi.SSID().c_str());
+        else strcpy(val, "ON (Disc) >");
         break;
       case 1: snprintf(val, sizeof(val), "%s >", tailscaleStatusShort()); break;
-      case 2: strcpy(val, bleIsConnected() ? "Connected >" : "Pair KB >"); break;
+      case 2:
+        if (!bleIsEnabled()) strcpy(val, "OFF >");
+        else strcpy(val, bleIsConnected() ? "Connected >" : "ON (Pair) >");
+        break;
       case 3: strcpy(val, gConfig.gyroAuto ? "ON" : "OFF"); break;
       case 4:
         switch (gConfig.orientation) {
@@ -503,6 +510,7 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
 }
 
 static void toggleSetting(int idx) {
+  if (idx != 20) sdFormatConfirm = false;
   switch (idx) {
     case 0:
       sdFormatConfirm = false;
@@ -557,7 +565,7 @@ static void toggleSetting(int idx) {
     case 9:
       gConfig.tailscaleAutoConnect = !gConfig.tailscaleAutoConnect;
       storageSaveConfig(gConfig);
-      if (gConfig.tailscaleAutoConnect && wifiMgrIsConnected() && !tailscaleIsConnected()) {
+      if (gConfig.tailscaleAutoConnect && wifiMgrIsEnabled() && wifiMgrIsConnected() && !tailscaleIsConnected()) {
         tailscaleStart();
       }
       break;
@@ -631,9 +639,9 @@ static void toggleSetting(int idx) {
 void handleSettingsTap(GfxRenderer& r, int x, int y) {
   int bar = uiHitBottomBar(r, x, y);
   if (bar >= 0) {
-    if (bar == 0) { settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
-    else if (bar == 1) { settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
-    else if (bar == 2) { gScreen = AppScreen::HOME; gScreenDirty = true; }
+    if (bar == 0) { sdFormatConfirm = false; settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
+    else if (bar == 1) { sdFormatConfirm = false; settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
+    else if (bar == 2) { sdFormatConfirm = false; gScreen = AppScreen::HOME; gScreenDirty = true; }
     else if (bar == 3) { toggleSetting(settingsSel); }
     return;
   }
@@ -644,19 +652,21 @@ void handleSettingsTap(GfxRenderer& r, int x, int y) {
   int startIdx = (settingsSel >= maxVis) ? (settingsSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
     int row = (y - listTop) / lineH;
-    int idx = startIdx + row;
-    if (idx >= 0 && idx < SETTINGS_COUNT) {
-      settingsSel = idx;
-      toggleSetting(idx);
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      if (idx >= 0 && idx < SETTINGS_COUNT) {
+        settingsSel = idx;
+        toggleSetting(idx);
+      }
     }
   }
 }
 
 void handleSettingsKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::HOME; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_UP) { settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_DOWN) { settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
+  if (ev.hidCode == HID_KEY_ESCAPE) { sdFormatConfirm = false; gScreen = AppScreen::HOME; gScreenDirty = true; }
+  else if (ev.hidCode == HID_KEY_UP) { sdFormatConfirm = false; settingsSel = (settingsSel + SETTINGS_COUNT - 1) % SETTINGS_COUNT; gScreenDirty = true; }
+  else if (ev.hidCode == HID_KEY_DOWN) { sdFormatConfirm = false; settingsSel = (settingsSel + 1) % SETTINGS_COUNT; gScreenDirty = true; }
   else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') { toggleSetting(settingsSel); }
 }
 
@@ -676,22 +686,32 @@ bool quickSettingsConsumeSleepRequest() {
   return true;
 }
 
-static void qsMetrics(GfxRenderer& r, int& px, int& py, int& pw, int& ph, int& cols, int& rows) {
+static void qsMetrics(GfxRenderer& r, int& px, int& py, int& pw, int& ph, int& cols, int& rows,
+                      int& gridTop, int& gridH) {
   int sw = r.getScreenWidth();
   int sh = r.getScreenHeight();
   pw = sw - 24;
-  ph = (sh >= 600) ? 240 : 210;
+  if (sw > sh) {
+    cols = 4;
+    rows = 2;
+    ph = 216;
+  } else {
+    cols = 2;
+    rows = 4;
+    ph = 328;
+  }
   px = 12;
   py = STATUS_BAR_H + 8;
-  cols = 3;
-  rows = 2;
+  gridTop = py + 38;
+  gridH = ph - 46;
 }
 
 void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
+  (void)gpio;
   if (!qsOpen) return;
   const bool tc = !gConfig.darkMode;
-  int px, py, pw, ph, cols, rows;
-  qsMetrics(r, px, py, pw, ph, cols, rows);
+  int px, py, pw, ph, cols, rows, gridTop, gridH;
+  qsMetrics(r, px, py, pw, ph, cols, rows, gridTop, gridH);
 
   // Panel background & double border
   uiFillRect(r, px, py, pw, ph, !tc);
@@ -701,29 +721,31 @@ void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
   uiText(r, FONT_SMALL, px + 12, py + 8, "Quick Settings (Swipe Up to Close)", pw - 24, tc, EpdFontFamily::BOLD);
   uiLine(r, px + 8, py + 30, px + pw - 8, py + 30, tc);
 
-  const int gridTop = py + 38;
-  const int gridH = ph - 46;
   const int tw = (pw - 16) / cols;
   const int th = gridH / rows;
 
-  const char* titles[6] = {
+  const char* titles[8] = {
+    wifiMgrIsEnabled() ? "Wi-Fi: ON" : "Wi-Fi: OFF",
+    !wifiMgrIsEnabled() ? "TS (No WF)" : (tailscaleIsConnected() ? "Tailscale" : "Start TS"),
+    bleIsEnabled() ? (bleIsConnected() ? "BT: CONN" : "BT: ON") : "BT: OFF",
     gConfig.gyroAuto ? "Gyro: AUTO" : "Gyro: LOCK",
     "Rotate 90",
     gConfig.darkMode ? "Dark Mode" : "Light Mode",
-    tailscaleIsConnected() ? "Tailscale" : "Start TS",
     "Clean E-Ink",
     "Sleep Now"
   };
-  bool activeFlags[6] = {
+  bool activeFlags[8] = {
+    wifiMgrIsEnabled(),
+    tailscaleIsConnected(),
+    bleIsEnabled(),
     gConfig.gyroAuto,
     false,
     gConfig.darkMode,
-    tailscaleIsConnected(),
     false,
     false
   };
 
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 8; i++) {
     int c = i % cols;
     int row = i / cols;
     int tx = px + 8 + c * tw + 4;
@@ -734,16 +756,14 @@ void drawQuickSettings(GfxRenderer& r, HalGPIO& gpio) {
 
 void handleQuickSettingsTap(GfxRenderer& r, int x, int y) {
   if (!qsOpen) return;
-  int px, py, pw, ph, cols, rows;
-  qsMetrics(r, px, py, pw, ph, cols, rows);
+  int px, py, pw, ph, cols, rows, gridTop, gridH;
+  qsMetrics(r, px, py, pw, ph, cols, rows, gridTop, gridH);
 
   // Tap outside panel closes overlay
   if (x < px || x > px + pw || y < py || y > py + ph) {
     quickSettingsClose();
     return;
   }
-  const int gridTop = py + 40;
-  const int gridH = ph - 48;
   if (y < gridTop) {
     quickSettingsClose();
     return;
@@ -758,29 +778,35 @@ void handleQuickSettingsTap(GfxRenderer& r, int x, int y) {
 
   switch (idx) {
     case 0:
+      wifiMgrSetEnabled(!wifiMgrIsEnabled());
+      break;
+    case 1:
+      if (tailscaleIsConnected()) tailscaleStop();
+      else if (wifiMgrIsEnabled()) tailscaleStart();
+      break;
+    case 2:
+      bleSetEnabled(!bleIsEnabled());
+      break;
+    case 3:
       gConfig.gyroAuto = !gConfig.gyroAuto;
       storageSaveConfig(gConfig);
       break;
-    case 1:
+    case 4:
       gConfig.gyroAuto = false;
       applyOrientation((Orientation)(((int)gConfig.orientation + 1) % 4));
       storageSaveConfig(gConfig);
       break;
-    case 2:
+    case 5:
       gConfig.darkMode = !gConfig.darkMode;
       gForceFullRefresh = true;
       storageSaveConfig(gConfig);
       break;
-    case 3:
-      if (tailscaleIsConnected()) tailscaleStop();
-      else tailscaleStart();
-      break;
-    case 4:
+    case 6:
       quickSettingsClose();
       gForceFullRefresh = true;
       gScreenDirty = true;
       return;
-    case 5:
+    case 7:
       quickSettingsClose();
       qsSleepReq = true;
       return;

@@ -1,5 +1,6 @@
 #include "ble_kbd.h"
 #include "ui_core.h"
+#include "storage_mgr.h"
 #include "ota_update.h"
 #include "voice_note.h"
 
@@ -28,6 +29,19 @@ struct BleDev {
   bool hasName = false;
 };
 
+enum class BleRetryMode : uint8_t {
+  NONE = 0,
+  DISCONNECT_RETRY,  // Unexpected disconnect: retry every 10s for 1 min (6x) -> auto-OFF
+  ENABLE_RETRY       // BT turned ON / boot: retry last KB up to 3x -> stop & allow Scan/Pair
+};
+
+static constexpr int MAX_PAIRED_KB = 4;
+static constexpr unsigned long BLE_DISCONN_RETRY_INTERVAL_MS = 10000UL;
+static constexpr unsigned long BLE_DISCONN_AUTO_OFF_MS       = 60000UL;
+static constexpr int BLE_DISCONN_MAX_ATTEMPTS                = 6;
+static constexpr unsigned long BLE_ENABLE_RETRY_INTERVAL_MS  = 2500UL;
+static constexpr int BLE_ENABLE_MAX_ATTEMPTS                 = 3;
+
 static SemaphoreHandle_t bleMutex = nullptr;
 static std::vector<BleDev> scannedDevs;
 static int bleSel = 0;
@@ -37,20 +51,26 @@ static volatile bool bleConnected = false;
 static volatile bool bleConnecting = false;
 static volatile bool authSuccess = false;
 static volatile uint32_t passkeyShown = 0;
+static volatile bool userDisconnectReq = false;
+
 static std::string targetAddr;
 static std::string targetName;
 static uint8_t targetAddrType = 0;
+static bool targetManualPair = false;
 static bool pendingConnect = false;
+static std::string bleStatusLine = "Ready";
+
+static BleRetryMode retryMode = BleRetryMode::NONE;
+static int retryAttempt = 0;
+static unsigned long disconnectStartMs = 0;
+static unsigned long nextRetryMs = 0;
+
 static uint8_t lastReport[8] = {0};
 static uint8_t inputReportId = 0;
 static NimBLEClient* pClient = nullptr;
 static TaskHandle_t connectTaskHandle = nullptr;
 static QueueHandle_t keyQueue = nullptr;
 static Preferences blePrefs;
-static unsigned long lastReconnectMs = 0;
-static unsigned long reconnectDelayMs = 4000;
-static int reconnectIdx = 0;
-static constexpr int MAX_PAIRED_KB = 4;
 
 static char hidToAscii(uint8_t code, uint8_t mod) {
   bool shift = isShift(mod);
@@ -97,6 +117,7 @@ static void pushKeyEvent(uint8_t code, uint8_t mod, bool pressed) {
 }
 
 static void onKeyboardNotify(NimBLERemoteCharacteristic*, uint8_t* pData, size_t length, bool) {
+  if (!gConfig.bleEnabled) return;
   if (inputReportId != 0 && length > 0 && pData[0] == inputReportId) {
     pData++;
     length--;
@@ -173,6 +194,13 @@ static bool nvsLoadKbLocked(int idx, std::string& addr, std::string& name, uint8
   return !addr.empty();
 }
 
+static bool nvsLoadLastKbLocked(std::string& addr, std::string& name, uint8_t& type) {
+  int cnt = nvsKbCountLocked();
+  if (cnt <= 0) return false;
+  int idx = blePrefs.getUChar("last", 0) % cnt;
+  return nvsLoadKbLocked(idx, addr, name, type);
+}
+
 static void sortScannedDevsLocked() {
   std::sort(scannedDevs.begin(), scannedDevs.end(), [](const BleDev& a, const BleDev& b) {
     if (a.isHid != b.isHid) return a.isHid > b.isHid;
@@ -183,6 +211,7 @@ static void sortScannedDevsLocked() {
 
 static class ProdigyScanCallbacks : public NimBLEScanCallbacks {
   void onResult(const NimBLEAdvertisedDevice* dev) override {
+    if (!gConfig.bleEnabled) return;
     if (!dev->isConnectable() && !showAllBeacons) return;
     bool isHid = dev->isAdvertisingService(hidServiceUUID);
     bool hasName = dev->haveName() && !dev->getName().empty();
@@ -219,12 +248,28 @@ static class ProdigyClientCallbacks : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient*) override {
     Serial.println("[BLE] Connected");
   }
-  void onDisconnect(NimBLEClient*, int) override {
+  void onDisconnect(NimBLEClient*, int reason) override {
+    bool wasReady = bleConnected;
     bleConnected = false;
     authSuccess = false;
+    passkeyShown = 0;
     memset(lastReport, 0, sizeof(lastReport));
-    lastReconnectMs = millis();
-    Serial.println("[BLE] Disconnected");
+    Serial.printf("[BLE] Disconnected (reason=%d wasReady=%d userReq=%d bleEn=%d)\n",
+                  reason, wasReady ? 1 : 0, userDisconnectReq ? 1 : 0, gConfig.bleEnabled ? 1 : 0);
+
+    // Unexpected drop from an active connection while BT is ON ->
+    // retry every 10 seconds for 1 minute, then auto-turn BT OFF!
+    if (wasReady && gConfig.bleEnabled && !userDisconnectReq) {
+      if (bleMutex && xSemaphoreTake(bleMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        retryMode = BleRetryMode::DISCONNECT_RETRY;
+        retryAttempt = 0;
+        disconnectStartMs = millis();
+        // Run 6 retries spaced 10s apart (~2s, 12s, 22s, 32s, 42s, 52s) across the 1-min window
+        nextRetryMs = disconnectStartMs + 2000UL;
+        bleStatusLine = "Disconnected - Reconnecting (10s x 1m)...";
+        xSemaphoreGive(bleMutex);
+      }
+    }
     gScreenDirty = true;
   }
   bool onConnParamsUpdateRequest(NimBLEClient*, const ble_gap_upd_params*) override {
@@ -292,56 +337,195 @@ static bool setupHid() {
   return false;
 }
 
+static void waitClientDisconnected(unsigned long maxMs) {
+  if (!pClient) return;
+  if (pClient->isConnected()) {
+    userDisconnectReq = true;
+    pClient->disconnect();
+  }
+  unsigned long t0 = millis();
+  while (pClient->isConnected() && (millis() - t0 < maxMs)) {
+    vTaskDelay(pdMS_TO_TICKS(30));
+  }
+}
+
+static bool connectAndSubscribeOnce(const NimBLEAddress& addr, uint32_t timeoutMs, bool& outSecFailed) {
+  outSecFailed = false;
+  if (!gConfig.bleEnabled) return false;
+  pClient->setConnectTimeout(timeoutMs);
+  authSuccess = false;
+  userDisconnectReq = false;
+
+  if (!pClient->connect(addr, true)) {
+    return false;
+  }
+  if (!gConfig.bleEnabled) {
+    waitClientDisconnected(800);
+    return false;
+  }
+
+  // Synchronous security / bonding handshake
+  bool secOk = pClient->secureConnection();
+  if (!secOk || !pClient->isConnected()) {
+    outSecFailed = true;
+    waitClientDisconnected(1000);
+    return false;
+  }
+  authSuccess = true;
+
+  if (setupHid()) {
+    return true;
+  }
+  waitClientDisconnected(1000);
+  return false;
+}
+
 static void bleConnectTask(void*) {
   bleConnecting = true;
   authSuccess = false;
+  gScreenDirty = true;
 
   std::string localAddr, localName;
   uint8_t localType = 0;
+  bool localManual = false;
+  BleRetryMode curMode = BleRetryMode::NONE;
+  int curAttempt = 0;
+
   xSemaphoreTake(bleMutex, portMAX_DELAY);
   localAddr = targetAddr;
   localName = targetName;
   localType = targetAddrType;
+  localManual = targetManualPair;
+  curMode = retryMode;
+  curAttempt = retryAttempt;
   xSemaphoreGive(bleMutex);
 
+  if (!gConfig.bleEnabled || localAddr.empty()) {
+    bleConnecting = false;
+    connectTaskHandle = nullptr;
+    gScreenDirty = true;
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  // Ensure any previous connection is completely torn down before reconnecting
   if (pClient && pClient->isConnected()) {
-    pClient->disconnect();
-    vTaskDelay(pdMS_TO_TICKS(200));
+    waitClientDisconnected(1500);
+    vTaskDelay(pdMS_TO_TICKS(150));
   }
 
   if (!pClient) {
     pClient = NimBLEDevice::createClient();
     pClient->setClientCallbacks(&clientCb, false);
     pClient->setConnectionParams(24, 40, 0, 200);
-    pClient->setConnectTimeout(10000);
   }
 
   NimBLEAddress addr(localAddr, localType);
-  bool ok = pClient->connect(addr, true);
-  if (ok) {
-    pClient->secureConnection();
-    unsigned long t0 = millis();
-    while (!authSuccess && pClient->isConnected() && (millis() - t0 < 8000)) {
-      vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    if (pClient->isConnected() && setupHid()) {
-      bleConnected = true;
-      reconnectDelayMs = 4000;
+  uint32_t connTimeout = localManual ? 8000 : 6000;
+  bool secFailed = false;
+  bool ready = connectAndSubscribeOnce(addr, connTimeout, secFailed);
+
+  // Stale-bond recovery on explicit user Pair: clear old bond and retry once cleanly!
+  if (!ready && localManual && gConfig.bleEnabled && !pendingConnect) {
+    Serial.printf("[BLE] Pair retry after clearing stale bond for %s\n", localAddr.c_str());
+    NimBLEDevice::deleteBond(addr);
+    vTaskDelay(pdMS_TO_TICKS(250));
+    ready = connectAndSubscribeOnce(addr, 8000, secFailed);
+  }
+
+  if (ready && gConfig.bleEnabled) {
+    bleConnected = true;
+    userDisconnectReq = false;
+    xSemaphoreTake(bleMutex, portMAX_DELAY);
+    retryMode = BleRetryMode::NONE;
+    retryAttempt = 0;
+    nvsSaveKbLocked(localAddr, localName.empty() ? localAddr : localName, localType);
+    bleStatusLine = "Connected: " + (localName.empty() ? localAddr : localName);
+    xSemaphoreGive(bleMutex);
+    Serial.printf("[BLE] HID Ready: %s (%s)\n", localName.c_str(), localAddr.c_str());
+  } else {
+    bleConnected = false;
+    if (gConfig.bleEnabled && !pendingConnect) {
       xSemaphoreTake(bleMutex, portMAX_DELAY);
-      nvsSaveKbLocked(localAddr, localName.empty() ? localAddr : localName, localType);
+      if (localManual) {
+        bleStatusLine = "Pair failed: " + (localName.empty() ? localAddr : localName);
+      } else if (curMode == BleRetryMode::DISCONNECT_RETRY) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "Retry %d/%d failed (next in 10s)", curAttempt, BLE_DISCONN_MAX_ATTEMPTS);
+        bleStatusLine = buf;
+      } else if (curMode == BleRetryMode::ENABLE_RETRY) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "Last KB retry %d/%d failed", curAttempt, BLE_ENABLE_MAX_ATTEMPTS);
+        bleStatusLine = buf;
+        nextRetryMs = millis() + BLE_ENABLE_RETRY_INTERVAL_MS;
+      }
       xSemaphoreGive(bleMutex);
-      Serial.printf("[BLE] HID Ready: %s\n", localName.c_str());
-    } else {
-      if (pClient->isConnected()) pClient->disconnect();
-      bleConnected = false;
     }
   }
 
   bleConnecting = false;
-  lastReconnectMs = millis();
   gScreenDirty = true;
   connectTaskHandle = nullptr;
   vTaskDelete(nullptr);
+}
+
+static void bleSetEnabledInternal(bool en, bool autoOff) {
+  gConfig.bleEnabled = en;
+  storageSaveConfig(gConfig);
+
+  if (!en) {
+    Serial.printf("[BLE] Turning Bluetooth OFF (autoOff=%d)\n", autoOff ? 1 : 0);
+    userDisconnectReq = true;
+    NimBLEDevice::getScan()->stop();
+    isScanning = false;
+
+    xSemaphoreTake(bleMutex, portMAX_DELAY);
+    retryMode = BleRetryMode::NONE;
+    retryAttempt = 0;
+    pendingConnect = false;
+    scannedDevs.clear();
+    bleSel = 0;
+    bleStatusLine = autoOff ? "BT Auto-OFF (1m timeout)" : "Bluetooth OFF";
+    xSemaphoreGive(bleMutex);
+
+    if (pClient) {
+      if (bleConnecting) pClient->cancelConnect();
+      if (pClient->isConnected()) pClient->disconnect();
+    }
+    bleConnected = false;
+    authSuccess = false;
+    passkeyShown = 0;
+    gScreenDirty = true;
+    return;
+  }
+
+  // Turning Bluetooth ON:
+  // Automatically try connecting to the last-connected keyboard up to 3 times;
+  // after 3 failed attempts, stop auto-retry and scan so the user can pair a new device.
+  Serial.println("[BLE] Turning Bluetooth ON...");
+  userDisconnectReq = false;
+  bool hasSaved = false;
+  std::string lastA, lastN;
+  uint8_t lastT = 0;
+
+  xSemaphoreTake(bleMutex, portMAX_DELAY);
+  hasSaved = nvsLoadLastKbLocked(lastA, lastN, lastT);
+  if (hasSaved) {
+    retryMode = BleRetryMode::ENABLE_RETRY;
+    retryAttempt = 0;
+    nextRetryMs = millis();
+    bleStatusLine = "Auto-connecting " + lastN + " (1/3)...";
+  } else {
+    retryMode = BleRetryMode::NONE;
+    retryAttempt = 0;
+    bleStatusLine = "Bluetooth ON - Scan to pair";
+  }
+  xSemaphoreGive(bleMutex);
+
+  if (!hasSaved && gScreen == AppScreen::BLUETOOTH) {
+    bleKbdStartScan(true);
+  }
+  gScreenDirty = true;
 }
 
 void bleKbdBegin() {
@@ -362,17 +546,95 @@ void bleKbdBegin() {
   scan->setWindow(80);
   scan->setActiveScan(true);
 
+  if (!gConfig.bleEnabled) {
+    bleStatusLine = "Bluetooth OFF";
+    Serial.println("[BLE] Booted with Bluetooth OFF");
+    return;
+  }
+
   xSemaphoreTake(bleMutex, portMAX_DELAY);
-  int cnt = nvsKbCountLocked();
-  if (cnt > 0) {
-    reconnectIdx = blePrefs.getUChar("last", 0) % cnt;
-    lastReconnectMs = millis();
+  std::string lastA, lastN;
+  uint8_t lastT = 0;
+  if (nvsLoadLastKbLocked(lastA, lastN, lastT)) {
+    retryMode = BleRetryMode::ENABLE_RETRY;
+    retryAttempt = 0;
+    nextRetryMs = millis() + 800;
+    bleStatusLine = "Auto-connecting " + lastN + " (1/3)...";
+  } else {
+    bleStatusLine = "Ready - Tap Scan to pair";
   }
   xSemaphoreGive(bleMutex);
 }
 
-void bleKbdStartScan() {
-  if (isScanning || bleConnecting) return;
+bool bleIsEnabled() {
+  return gConfig.bleEnabled;
+}
+
+void bleSetEnabled(bool en) {
+  if (gConfig.bleEnabled == en) {
+    gScreenDirty = true;
+    return;
+  }
+  bleSetEnabledInternal(en, false);
+}
+
+bool bleIsConnected() {
+  return gConfig.bleEnabled && bleConnected;
+}
+
+bool bleIsAutoRetrying() {
+  return gConfig.bleEnabled && (retryMode != BleRetryMode::NONE);
+}
+
+void bleKbdDisconnect() {
+  userDisconnectReq = true;
+  xSemaphoreTake(bleMutex, portMAX_DELAY);
+  retryMode = BleRetryMode::NONE;
+  retryAttempt = 0;
+  pendingConnect = false;
+  bleStatusLine = "Disconnected (manual)";
+  xSemaphoreGive(bleMutex);
+
+  if (pClient) {
+    if (bleConnecting) pClient->cancelConnect();
+    if (pClient->isConnected()) pClient->disconnect();
+  }
+  bleConnected = false;
+  gScreenDirty = true;
+}
+
+void bleKbdStartScan(bool forceRestart) {
+  if (!gConfig.bleEnabled) {
+    bleStatusLine = "Bluetooth OFF - tap 'BT ON' first";
+    gScreenDirty = true;
+    return;
+  }
+  if (isScanning && !forceRestart) return;
+  if (!forceRestart && (bleConnecting || pendingConnect)) return;
+
+  // User-initiated Scan cancels any background auto-reconnect so scanning works immediately!
+  xSemaphoreTake(bleMutex, portMAX_DELAY);
+  if (forceRestart) {
+    retryMode = BleRetryMode::NONE;
+    retryAttempt = 0;
+    pendingConnect = false;
+  }
+  xSemaphoreGive(bleMutex);
+
+  if (bleConnecting) {
+    if (pClient) pClient->cancelConnect();
+    // Wait briefly for cancelled task to release BLE controller
+    unsigned long w0 = millis();
+    while (bleConnecting && (millis() - w0 < 400)) delay(20);
+    if (bleConnecting) {
+      xSemaphoreTake(bleMutex, portMAX_DELAY);
+      bleStatusLine = "Stopping connect... tap Scan again";
+      xSemaphoreGive(bleMutex);
+      gScreenDirty = true;
+      return;
+    }
+  }
+
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->stop();
   scan->clearResults();
@@ -380,6 +642,7 @@ void bleKbdStartScan() {
   xSemaphoreTake(bleMutex, portMAX_DELAY);
   scannedDevs.clear();
   bleSel = 0;
+  bleStatusLine = "Scanning BLE keyboards...";
   xSemaphoreGive(bleMutex);
 
   scan->setScanCallbacks(&scanCb, true);
@@ -390,44 +653,104 @@ void bleKbdStartScan() {
 }
 
 void bleKbdLoop() {
+  if (!gConfig.bleEnabled) return;
+
   if (isScanning && !NimBLEDevice::getScan()->isScanning()) {
     isScanning = false;
     xSemaphoreTake(bleMutex, portMAX_DELAY);
     sortScannedDevsLocked();
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Found %d devices (%s)",
+             (int)scannedDevs.size(), showAllBeacons ? "all" : "HID/Named");
+    bleStatusLine = buf;
     xSemaphoreGive(bleMutex);
     if (gScreen == AppScreen::BLUETOOTH) gScreenDirty = true;
   }
 
+  // Spawn pending connection task as soon as previous task has exited
   if (pendingConnect && !bleConnecting && !connectTaskHandle) {
     pendingConnect = false;
     xTaskCreatePinnedToCore(bleConnectTask, "ble_conn", 6144, nullptr, 2, &connectTaskHandle, 0);
     return;
   }
 
-  if (!bleConnected && !bleConnecting && !isScanning && !connectTaskHandle &&
-      !otaServerIsRunning() && !voiceNoteIsBusy()) {
-    if (millis() - lastReconnectMs >= reconnectDelayMs) {
-      xSemaphoreTake(bleMutex, portMAX_DELAY);
-      int cnt = nvsKbCountLocked();
-      if (cnt > 0) {
+  // Auto-reconnect state machine (only runs when idle & not interfering with OTA/Voice/Scan)
+  if (!bleConnected && !bleConnecting && !pendingConnect && !connectTaskHandle &&
+      !isScanning && !otaServerIsRunning() && !voiceNoteIsBusy()) {
+    unsigned long now = millis();
+    bool triggerAutoOff = false;
+    bool triggerScanAfterEnableStop = false;
+
+    xSemaphoreTake(bleMutex, portMAX_DELAY);
+    if (retryMode == BleRetryMode::DISCONNECT_RETRY) {
+      // 1-minute window expired OR all 6 attempts (every 10s) exhausted -> Auto-OFF BT!
+      if ((now - disconnectStartMs >= BLE_DISCONN_AUTO_OFF_MS) ||
+          (retryAttempt >= BLE_DISCONN_MAX_ATTEMPTS && (long)(now - nextRetryMs) >= 0)) {
+        retryMode = BleRetryMode::NONE;
+        triggerAutoOff = true;
+      } else if ((long)(now - nextRetryMs) >= 0) {
         std::string a, n;
         uint8_t t = 0;
-        if (nvsLoadKbLocked(reconnectIdx % cnt, a, n, t)) {
+        if (nvsLoadLastKbLocked(a, n, t)) {
+          retryAttempt++;
+          nextRetryMs = now + BLE_DISCONN_RETRY_INTERVAL_MS;
           targetAddr = a;
           targetName = n;
           targetAddrType = t;
+          targetManualPair = false;
           pendingConnect = true;
-          reconnectIdx = (reconnectIdx + 1) % cnt;
-          reconnectDelayMs = (reconnectDelayMs < 120000) ? (reconnectDelayMs * 2) : 120000;
+          char buf[64];
+          snprintf(buf, sizeof(buf), "Reconnecting %s (%d/%d)...",
+                   n.c_str(), retryAttempt, BLE_DISCONN_MAX_ATTEMPTS);
+          bleStatusLine = buf;
+          Serial.printf("[BLE] Disconnect retry %d/%d -> %s\n",
+                        retryAttempt, BLE_DISCONN_MAX_ATTEMPTS, n.c_str());
+        } else {
+          retryMode = BleRetryMode::NONE;
+          triggerAutoOff = true;
         }
       }
-      xSemaphoreGive(bleMutex);
-      lastReconnectMs = millis();
+    } else if (retryMode == BleRetryMode::ENABLE_RETRY) {
+      // BT turned ON: try last connected device up to 3 times, then stop & let user Scan/Pair!
+      if (retryAttempt >= BLE_ENABLE_MAX_ATTEMPTS) {
+        retryMode = BleRetryMode::NONE;
+        bleStatusLine = "Auto-connect stopped (3/3). Scan/Pair ready.";
+        triggerScanAfterEnableStop = (gScreen == AppScreen::BLUETOOTH);
+        Serial.println("[BLE] Enable auto-connect stopped after 3 tries -> ready for new pairing");
+        gScreenDirty = true;
+      } else if ((long)(now - nextRetryMs) >= 0) {
+        std::string a, n;
+        uint8_t t = 0;
+        if (nvsLoadLastKbLocked(a, n, t)) {
+          retryAttempt++;
+          nextRetryMs = now + BLE_ENABLE_RETRY_INTERVAL_MS;
+          targetAddr = a;
+          targetName = n;
+          targetAddrType = t;
+          targetManualPair = false;
+          pendingConnect = true;
+          char buf[64];
+          snprintf(buf, sizeof(buf), "Auto-connecting %s (%d/%d)...",
+                   n.c_str(), retryAttempt, BLE_ENABLE_MAX_ATTEMPTS);
+          bleStatusLine = buf;
+          Serial.printf("[BLE] Enable retry %d/%d -> %s\n",
+                        retryAttempt, BLE_ENABLE_MAX_ATTEMPTS, n.c_str());
+        } else {
+          retryMode = BleRetryMode::NONE;
+          bleStatusLine = "Bluetooth ON - Scan to pair";
+          triggerScanAfterEnableStop = (gScreen == AppScreen::BLUETOOTH);
+        }
+      }
+    }
+    xSemaphoreGive(bleMutex);
+
+    if (triggerAutoOff) {
+      bleSetEnabledInternal(false, true);
+    } else if (triggerScanAfterEnableStop) {
+      bleKbdStartScan(true);
     }
   }
 }
-
-bool bleIsConnected() { return bleConnected; }
 
 bool bleKbdPopEvent(KeyEvent& out) {
   if (!keyQueue) return false;
@@ -435,18 +758,49 @@ bool bleKbdPopEvent(KeyEvent& out) {
 }
 
 static void connectSelected(int idx) {
-  if (bleConnecting) return;
+  if (!gConfig.bleEnabled) return;
+
+  // Explicit user Pair ALWAYS stops scanning & cancels any auto-retry loop!
   NimBLEDevice::getScan()->stop();
   isScanning = false;
 
+  std::string a, n;
+  uint8_t t = 0;
+  bool foundTarget = false;
+
   xSemaphoreTake(bleMutex, portMAX_DELAY);
+  retryMode = BleRetryMode::NONE;
+  retryAttempt = 0;
+
   if (idx >= 0 && idx < (int)scannedDevs.size()) {
-    targetAddr = scannedDevs[idx].addr;
-    targetName = scannedDevs[idx].name;
-    targetAddrType = scannedDevs[idx].addrType;
+    a = scannedDevs[idx].addr;
+    n = scannedDevs[idx].name;
+    t = scannedDevs[idx].addrType;
+    foundTarget = true;
+  } else if (scannedDevs.empty() && nvsLoadLastKbLocked(a, n, t)) {
+    // No scan list yet -> Pair button directly reconnects the last saved keyboard!
+    foundTarget = true;
+  }
+
+  if (foundTarget) {
+    targetAddr = a;
+    targetName = n;
+    targetAddrType = t;
+    targetManualPair = true;
     pendingConnect = true;
+    bleStatusLine = "Pairing " + n + "...";
   }
   xSemaphoreGive(bleMutex);
+
+  if (!foundTarget) {
+    bleKbdStartScan(true);
+    return;
+  }
+
+  // If a previous auto-reconnect attempt was mid-flight, cancel it so our manual Pair starts ASAP!
+  if (bleConnecting && pClient) {
+    pClient->cancelConnect();
+  }
   gScreenDirty = true;
 }
 
@@ -456,11 +810,15 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
   const bool tc = !gConfig.darkMode;
 
   std::vector<BleDev> snap;
-  std::string curAddrSnap, curNameSnap;
+  std::string curAddrSnap, curNameSnap, statusSnap, lastSavedName;
+  bool hasSavedKb = false;
   xSemaphoreTake(bleMutex, portMAX_DELAY);
   snap = scannedDevs;
   curAddrSnap = targetAddr;
   curNameSnap = targetName;
+  statusSnap = bleStatusLine;
+  std::string tmpA; uint8_t tmpT = 0;
+  hasSavedKb = nvsLoadLastKbLocked(tmpA, lastSavedName, tmpT);
   if (bleSel >= (int)snap.size() && !snap.empty()) bleSel = (int)snap.size() - 1;
   xSemaphoreGive(bleMutex);
 
@@ -469,39 +827,55 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
   uiDrawStatusBar(r, gpio, "Bluetooth Keyboard");
 
   char statusBuf[96];
-  if (passkeyShown > 0) {
+  if (!gConfig.bleEnabled) {
+    snprintf(statusBuf, sizeof(statusBuf), "%s", statusSnap.c_str());
+  } else if (passkeyShown > 0) {
     snprintf(statusBuf, sizeof(statusBuf), "PAIRING CODE: %06u (type on KB)", (unsigned)passkeyShown);
   } else if (bleConnected) {
     snprintf(statusBuf, sizeof(statusBuf), "Connected: %s", curNameSnap.c_str());
-  } else if (bleConnecting) {
-    snprintf(statusBuf, sizeof(statusBuf), "Connecting to %s...", curNameSnap.c_str());
+  } else if (bleConnecting || pendingConnect) {
+    snprintf(statusBuf, sizeof(statusBuf), "%s", statusSnap.c_str());
   } else if (isScanning) {
     snprintf(statusBuf, sizeof(statusBuf), "Scanning... (%d %s)", (int)snap.size(),
-             showAllBeacons ? "all" : "filtered");
+             showAllBeacons ? "all" : "HID/Named");
   } else {
-    snprintf(statusBuf, sizeof(statusBuf), "Found %d devices (%s)", (int)snap.size(),
-             showAllBeacons ? "all BLE" : "HID/Named only");
+    snprintf(statusBuf, sizeof(statusBuf), "%s", statusSnap.c_str());
   }
-  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, statusBuf, sw - 96, tc);
+  uiText(r, FONT_SMALL, 10, STATUS_BAR_H + 8, statusBuf, gConfig.bleEnabled ? (sw - 104) : (sw - 20), tc);
+
+  if (gConfig.bleEnabled) {
+    uiButton(r, sw - 90, STATUS_BAR_H + 4, 82, 24, showAllBeacons ? "Show:All" : "Show:HID", false);
+  }
 
   const int listTop = STATUS_BAR_H + 34;
   const int lineH = 34;
   int maxVis = (sh - listTop - BOTTOM_BAR_H - 4) / lineH;
   if (maxVis < 1) maxVis = 1;
+  uiLine(r, 6, listTop - 3, sw - 6, listTop - 3, tc);
 
-  if (!snap.empty() && (int)snap.size() > maxVis) {
-    char pg[24];
-    int pageNum = (bleSel / maxVis) + 1;
-    int totalPages = ((int)snap.size() + maxVis - 1) / maxVis;
-    snprintf(pg, sizeof(pg), "Pg %d/%d", pageNum, totalPages);
-    uiRightText(r, FONT_SMALL, sw - 10, STATUS_BAR_H + 8, pg, tc, EpdFontFamily::REGULAR, 78);
-  }
-  uiLine(r, 6, listTop - 4, sw - 6, listTop - 4, tc);
-
-  if (snap.empty()) {
-    uiText(r, FONT_UI, 16, listTop + 20,
-           isScanning ? "Put BLE keyboard in pairing mode..." : "Tap 'Scan' to find BLE keyboards.",
-           sw - 32, tc);
+  if (!gConfig.bleEnabled) {
+    uiText(r, FONT_UI, 16, listTop + 20, "Bluetooth is turned OFF.", sw - 32, tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_SMALL, 16, listTop + 48, "Tap 'BT ON' below to reconnect last keyboard (3 tries)", sw - 32, tc);
+    uiText(r, FONT_SMALL, 16, listTop + 70, "or scan and pair a new BLE keyboard.", sw - 32, tc);
+    if (hasSavedKb) {
+      char lastBuf[80];
+      snprintf(lastBuf, sizeof(lastBuf), "Last paired: %s", lastSavedName.c_str());
+      uiText(r, FONT_SMALL, 16, listTop + 102, lastBuf, sw - 32, tc, EpdFontFamily::BOLD);
+    }
+  } else if (snap.empty()) {
+    if (isScanning) {
+      uiText(r, FONT_UI, 16, listTop + 20, "Put BLE keyboard in pairing mode...", sw - 32, tc);
+    } else if (hasSavedKb) {
+      char lastBuf[96];
+      snprintf(lastBuf, sizeof(lastBuf), "Last KB: %s", lastSavedName.c_str());
+      uiText(r, FONT_UI, 16, listTop + 20, lastBuf, sw - 32, tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, 16, listTop + 50,
+             bleConnected ? "Keyboard connected. Tap 'Disconn' to disconnect."
+                          : "Tap 'Pair' to reconnect last KB, or 'Scan' for new.",
+             sw - 32, tc);
+    } else {
+      uiText(r, FONT_UI, 16, listTop + 20, "Tap 'Scan' to find BLE keyboards.", sw - 32, tc);
+    }
   } else {
     int startIdx = (bleSel >= maxVis) ? (bleSel - maxVis + 1) : 0;
     for (int i = 0; i < maxVis && (startIdx + i) < (int)snap.size(); i++) {
@@ -518,22 +892,43 @@ void drawBluetoothScreen(GfxRenderer& r, HalGPIO& gpio) {
 
       char rssiBuf[16];
       snprintf(rssiBuf, sizeof(rssiBuf), "%ddBm", d.rssi);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf, (sel || cur) ? !tc : tc, EpdFontFamily::REGULAR, 76);
+      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), rssiBuf,
+                  (sel || cur) ? !tc : tc, EpdFontFamily::REGULAR, 76);
     }
   }
 
-  uiDrawBottomBar(r, "Scan", showAllBeacons ? "Filter:All" : "Filter:HID", "Back", "Pair");
+  if (gConfig.bleEnabled) {
+    uiDrawBottomBar(r, "BT OFF", "Scan", "Back", bleConnected ? "Disconn" : "Pair");
+  } else {
+    uiDrawBottomBar(r, "BT ON", "", "Back", "");
+  }
 }
 
 void handleBluetoothTap(GfxRenderer& r, int x, int y) {
   int bar = uiHitBottomBar(r, x, y);
   if (bar >= 0) {
-    if (bar == 0) { bleKbdStartScan(); }
-    else if (bar == 1) { showAllBeacons = !showAllBeacons; bleKbdStartScan(); }
-    else if (bar == 2) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
-    else if (bar == 3) { connectSelected(bleSel); }
+    if (bar == 0) {
+      bleSetEnabled(!gConfig.bleEnabled);
+    } else if (bar == 1 && gConfig.bleEnabled) {
+      bleKbdStartScan(true);
+    } else if (bar == 2) {
+      gScreen = AppScreen::SETTINGS;
+      gScreenDirty = true;
+    } else if (bar == 3 && gConfig.bleEnabled) {
+      if (bleConnected) bleKbdDisconnect();
+      else connectSelected(bleSel);
+    }
     return;
   }
+
+  // Top-right [Show:HID / Show:All] pill button when BT ON
+  if (gConfig.bleEnabled && y >= STATUS_BAR_H && y < STATUS_BAR_H + 34 && x >= r.getScreenWidth() - 96) {
+    showAllBeacons = !showAllBeacons;
+    bleKbdStartScan(true);
+    return;
+  }
+
+  if (!gConfig.bleEnabled) return;
 
   const int listTop = STATUS_BAR_H + 34;
   const int lineH = 34;
@@ -541,32 +936,46 @@ void handleBluetoothTap(GfxRenderer& r, int x, int y) {
   if (maxVis < 1) maxVis = 1;
   int startIdx = (bleSel >= maxVis) ? (bleSel - maxVis + 1) : 0;
   if (y >= listTop && y < r.getScreenHeight() - BOTTOM_BAR_H) {
-    int idx = startIdx + (y - listTop) / lineH;
-    xSemaphoreTake(bleMutex, portMAX_DELAY);
-    int sz = (int)scannedDevs.size();
-    xSemaphoreGive(bleMutex);
-    if (idx >= 0 && idx < sz) {
-      bleSel = idx;
-      connectSelected(idx);
+    int row = (y - listTop) / lineH;
+    if (row >= 0 && row < maxVis) {
+      int idx = startIdx + row;
+      xSemaphoreTake(bleMutex, portMAX_DELAY);
+      int sz = (int)scannedDevs.size();
+      xSemaphoreGive(bleMutex);
+      if (idx >= 0 && idx < sz) {
+        bleSel = idx;
+        connectSelected(idx);
+      }
     }
   }
 }
 
 void handleBluetoothKey(const KeyEvent& ev) {
   if (!ev.pressed) return;
+  if (ev.hidCode == HID_KEY_ESCAPE) {
+    gScreen = AppScreen::SETTINGS;
+    gScreenDirty = true;
+    return;
+  }
+  if (!gConfig.bleEnabled) {
+    if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
+      bleSetEnabled(true);
+    }
+    return;
+  }
+
   xSemaphoreTake(bleMutex, portMAX_DELAY);
   int sz = (int)scannedDevs.size();
   xSemaphoreGive(bleMutex);
 
-  if (ev.hidCode == HID_KEY_ESCAPE) { gScreen = AppScreen::SETTINGS; gScreenDirty = true; }
-  else if (ev.hidCode == HID_KEY_UP && sz > 0) {
+  if (ev.hidCode == HID_KEY_UP && sz > 0) {
     bleSel = (bleSel + sz - 1) % sz;
     gScreenDirty = true;
   } else if (ev.hidCode == HID_KEY_DOWN && sz > 0) {
     bleSel = (bleSel + 1) % sz;
     gScreenDirty = true;
   } else if (ev.hidCode == HID_KEY_ENTER || ev.ascii == '\n' || ev.ascii == '\r') {
-    if (sz == 0) bleKbdStartScan();
+    if (bleConnected) bleKbdDisconnect();
     else connectSelected(bleSel);
   }
 }
