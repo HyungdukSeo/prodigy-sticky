@@ -788,6 +788,10 @@ static void pollSerialCommands() {
         Serial.println("[CMD] BUS_OPEN triggered");
       } else if (serialCmdBuf == "BUS_INFO") {
         busDumpDebug();
+      } else if (serialCmdBuf.startsWith("SUBWAY_TEST ")) {
+        String kw = serialCmdBuf.substring(12);
+        kw.trim();
+        busTestSubwaySearch(kw.c_str());
       } else if (serialCmdBuf.startsWith("ORIENT ")) {
         int o = serialCmdBuf.substring(7).toInt();
         if (o >= 0 && o <= 3) {

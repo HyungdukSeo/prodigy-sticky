@@ -9,6 +9,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <cJSON.h>
+#include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
@@ -145,9 +146,13 @@ static std::string urlEncodeUtf8(const std::string& s) {
 
 static std::string formatServiceKey(const char* raw) {
   if (!raw || !raw[0]) return "";
+  std::string s(raw);
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+  if (s.empty()) return "";
   // Avoid double-encoding if user pasted an already URL-encoded data.go.kr key
-  if (strchr(raw, '%') != nullptr) return std::string(raw);
-  return urlEncodeUtf8(raw);
+  if (s.find('%') != std::string::npos) return s;
+  return urlEncodeUtf8(s);
 }
 
 static void setBusStatus(const std::string& st) {
@@ -160,21 +165,27 @@ static void setBusStatus(const std::string& st) {
   }
 }
 
-static bool httpGetJson(const std::string& url, std::string& outBody) {
+static bool httpGetJson(const std::string& url, std::string& outBody, int* outHttpStatus = nullptr) {
   outBody.clear();
+  if (outHttpStatus) *outHttpStatus = -1;
   esp_http_client_config_t cfg = {};
   cfg.url = url.c_str();
   cfg.method = HTTP_METHOD_GET;
-  cfg.timeout_ms = 10000;
+  cfg.timeout_ms = 12000;
   cfg.buffer_size = 2048;
+  cfg.buffer_size_tx = 1024;
+  if (url.rfind("https://", 0) == 0) {
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  }
 
   esp_http_client_handle_t cli = esp_http_client_init(&cfg);
   if (!cli) return false;
   esp_http_client_set_header(cli, "Connection", "close");
+  esp_http_client_set_header(cli, "Accept", "application/json, */*");
 
   esp_err_t err = esp_http_client_open(cli, 0);
   if (err != ESP_OK) {
-    Serial.printf("[TRANSIT] HTTP open err=%d url=%.90s\n", (int)err, url.c_str());
+    Serial.printf("[TRANSIT] HTTP open err=%d\n", (int)err);
     esp_http_client_cleanup(cli);
     return false;
   }
@@ -186,17 +197,14 @@ static bool httpGetJson(const std::string& url, std::string& outBody) {
     vTaskDelay(pdMS_TO_TICKS(15));
   }
   int status = (hdrLen >= 0) ? esp_http_client_get_status_code(cli) : -1;
-  if (status < 200 || status >= 300) {
-    Serial.printf("[TRANSIT] HTTP status=%d hdrLen=%d\n", status, hdrLen);
-    esp_http_client_close(cli);
-    esp_http_client_cleanup(cli);
-    return false;
-  }
+  if (outHttpStatus) *outHttpStatus = status;
 
-  outBody.reserve(16384);
+  // Read body even on HTTP 4xx/5xx so data.go.kr JSON error messages (e.g. 403 SERVICE_KEY) are parsed!
+  size_t maxCap = (status >= 200 && status < 300) ? 163840 : 4096;
+  outBody.reserve((status >= 200 && status < 300) ? 16384 : 512);
   char buf[1024];
   unsigned long lastRx = millis();
-  while (outBody.size() < 163840) {
+  while (outBody.size() < maxCap) {
     int n = esp_http_client_read(cli, buf, sizeof(buf));
     if (n > 0) {
       outBody.append(buf, (size_t)n);
@@ -209,6 +217,11 @@ static bool httpGetJson(const std::string& url, std::string& outBody) {
   }
   esp_http_client_close(cli);
   esp_http_client_cleanup(cli);
+
+  if (status < 200 || status >= 300) {
+    Serial.printf("[TRANSIT] HTTP status=%d hdrLen=%d body=%.200s\n", status, hdrLen, outBody.c_str());
+    return false;
+  }
   return !outBody.empty();
 }
 
@@ -896,14 +909,41 @@ static bool fetchSubwaySearchWorker(const std::string& keyword) {
     return false;
   }
 
-  std::string url = "http://apis.data.go.kr/1613000/SubwayInfo/GetKwrdFndSubwaySttnList?serviceKey=" +
+  std::string url = "https://apis.data.go.kr/1613000/SubwayInfo/GetKwrdFndSubwaySttnList?serviceKey=" +
                     formatServiceKey(gConfig.busApiKey) +
                     "&_type=json&numOfRows=30&pageNo=1&subwayStationName=" +
                     urlEncodeUtf8(keyword);
 
   std::string body;
-  if (!httpGetJson(url, body)) {
-    setSearchRes({}, "TAGO 네트워크 오류");
+  int httpStatus = -1;
+  bool ok = httpGetJson(url, body, &httpStatus);
+  if (!ok && httpStatus < 0) {
+    // Fallback to plain HTTP if TLS handshake fails
+    url = "http://apis.data.go.kr/1613000/SubwayInfo/GetKwrdFndSubwaySttnList?serviceKey=" +
+          formatServiceKey(gConfig.busApiKey) +
+          "&_type=json&numOfRows=30&pageNo=1&subwayStationName=" +
+          urlEncodeUtf8(keyword);
+    ok = httpGetJson(url, body, &httpStatus);
+  }
+  if (!ok) {
+    if (!body.empty()) {
+      cJSON* eroot = cJSON_Parse(body.c_str());
+      if (eroot) {
+        std::string apiErr = extractDataGoKrError(eroot);
+        cJSON_Delete(eroot);
+        if (!apiErr.empty()) {
+          setSearchRes({}, apiErr);
+          return false;
+        }
+      }
+      if (body.find("SERVICE_KEY_IS_NOT_REGISTERED") != std::string::npos || httpStatus == 403 || httpStatus == 401) {
+        setSearchRes({}, "TAGO API 키 미승인 (data.go.kr 활용신청)");
+        return false;
+      }
+    }
+    char ebuf[48];
+    snprintf(ebuf, sizeof(ebuf), "TAGO 오류 (HTTP %d)", httpStatus);
+    setSearchRes({}, ebuf);
     return false;
   }
 
@@ -949,7 +989,7 @@ static void probeOneSubwayDir(const std::string& stationId, const char* dayCode,
   outDirText.clear();
   outCount = 0;
 
-  std::string url = "http://apis.data.go.kr/1613000/SubwayInfo/GetSubwaySttnAcctoSchdulList?serviceKey=" +
+  std::string url = "https://apis.data.go.kr/1613000/SubwayInfo/GetSubwaySttnAcctoSchdulList?serviceKey=" +
                     formatServiceKey(gConfig.busApiKey) +
                     "&_type=json&numOfRows=60&pageNo=1&subwayStationId=" +
                     urlEncodeUtf8(stationId) +
@@ -957,8 +997,21 @@ static void probeOneSubwayDir(const std::string& stationId, const char* dayCode,
                     "&upDownTypeCode=" + udCode;
 
   std::string body;
-  if (!httpGetJson(url, body)) {
-    if (outErr.empty()) outErr = "네트워크 오류";
+  int httpStatus = -1;
+  if (!httpGetJson(url, body, &httpStatus)) {
+    if (!body.empty()) {
+      cJSON* eroot = cJSON_Parse(body.c_str());
+      if (eroot) {
+        std::string ae = extractDataGoKrError(eroot);
+        cJSON_Delete(eroot);
+        if (!ae.empty() && outErr.empty()) outErr = ae;
+      }
+    }
+    if (outErr.empty()) {
+      char eb[40];
+      snprintf(eb, sizeof(eb), "TAGO 오류 (HTTP %d)", httpStatus);
+      outErr = eb;
+    }
     return;
   }
 
@@ -1055,7 +1108,7 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req, bool backgroundOnly = f
   const char* dayName = dailyTypeLabel(dayCode);
   const char* udLabel = (ud == "D") ? "하행(외선)" : "상행(내선)";
 
-  std::string url = "http://apis.data.go.kr/1613000/SubwayInfo/GetSubwaySttnAcctoSchdulList?serviceKey=" +
+  std::string url = "https://apis.data.go.kr/1613000/SubwayInfo/GetSubwaySttnAcctoSchdulList?serviceKey=" +
                     formatServiceKey(gConfig.busApiKey) +
                     "&_type=json&numOfRows=350&pageNo=1&subwayStationId=" +
                     urlEncodeUtf8(stationId) +
@@ -1063,10 +1116,24 @@ static bool fetchSubwayArrivalsWorker(const BusReq& req, bool backgroundOnly = f
                     "&upDownTypeCode=" + ud;
 
   std::string body;
-  if (!httpGetJson(url, body)) {
+  int httpStatus = -1;
+  if (!httpGetJson(url, body, &httpStatus)) {
     if (!backgroundOnly) {
+      std::string errMsg;
+      if (!body.empty()) {
+        cJSON* eroot = cJSON_Parse(body.c_str());
+        if (eroot) {
+          errMsg = extractDataGoKrError(eroot);
+          cJSON_Delete(eroot);
+        }
+      }
+      if (errMsg.empty()) {
+        char eb[40];
+        snprintf(eb, sizeof(eb), "TAGO 오류 (HTTP %d)", httpStatus);
+        errMsg = eb;
+      }
       xSemaphoreTake(busMutex, portMAX_DELAY);
-      busStatus = "TAGO 네트워크 오류";
+      busStatus = errMsg;
       pendingOfflineFallback = true;
       xSemaphoreGive(busMutex);
     }
@@ -1755,6 +1822,13 @@ void busSetApiKey(const char* key) {
   gConfig.busApiKey[sizeof(gConfig.busApiKey) - 1] = '\0';
   storageSaveConfig(gConfig);
   Serial.println("[TRANSIT] API key saved to config.json");
+}
+
+void busTestSubwaySearch(const char* kw) {
+  if (!kw || !kw[0]) return;
+  subwaySearchQuery = kw;
+  enqueueSubwaySearch(kw);
+  Serial.printf("[CMD] SUBWAY_TEST '%s' queued\n", kw);
 }
 
 void busDumpDebug() {

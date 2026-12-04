@@ -24,3 +24,4 @@ void handleBusStopsSwipe(bool up);
 // USB serial commands / diagnostics
 void busSetApiKey(const char* key);
 void busDumpDebug();
+void busTestSubwaySearch(const char* kw);
