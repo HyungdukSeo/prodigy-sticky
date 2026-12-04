@@ -51,6 +51,8 @@ static unsigned long lastClockTickMs = 0;
 static unsigned long pwrDownMs = 0;
 static bool pwrVoiceStarted = false;
 static bool pwrIgnoreUntilRelease = false;
+static bool wakeIgnoreBtnsUntilAllUp = false;
+static unsigned long wakeVoiceGuardUntilMs = 0;
 static unsigned long chordDownMs = 0;
 static bool chordActive = false;
 static bool chordSleepFired = false;
@@ -463,11 +465,39 @@ static void pollPhysicalButtons() {
     dispatchGesture(gest, gx0, gy0, gx1, gy1);
   }
 
+  bool upDown = gGpio.isPressed(HalGPIO::BTN_UP);
+  bool dnDown = gGpio.isPressed(HalGPIO::BTN_DOWN);
+  bool pwrDown = gGpio.isPressed(HalGPIO::BTN_POWER);
+
+  // Single press of ANY physical button immediately wakes from Screensaver
+  // without requiring a long-press, and consumes the press until released so
+  // waking up can never trigger Voice Recording or stray navigation keys.
+  if (screensaverIsActive()) {
+    if (pwrDown || upDown || dnDown || gGpio.wasAnyPressed()) {
+      screensaverWake();
+      wakeIgnoreBtnsUntilAllUp = true;
+      wakeVoiceGuardUntilMs = millis() + 2000;
+      pwrDownMs = 0;
+      pwrVoiceStarted = false;
+      chordActive = false;
+      chordSleepFired = false;
+    }
+    return;
+  }
+
+  // Swallow buttons that were still held down during Sleep/Screensaver wake
+  if (wakeIgnoreBtnsUntilAllUp) {
+    if (!pwrDown && !upDown && !dnDown) {
+      wakeIgnoreBtnsUntilAllUp = false;
+    }
+    pwrDownMs = 0;
+    pwrVoiceStarted = false;
+    return;
+  }
+
   // Volume buttons (UP + DOWN held together):
   //   - Short simultaneous press (< 1.8s) -> Go Home (official Sticky chord)
   //   - Long hold (>= 1.8s)               -> Clean Deep Sleep (1m RTC clock cover)
-  bool upDown = gGpio.isPressed(HalGPIO::BTN_UP);
-  bool dnDown = gGpio.isPressed(HalGPIO::BTN_DOWN);
   if (upDown && dnDown) {
     screensaverNoteActivity();
     if (pwrVoiceStarted) {
@@ -522,6 +552,12 @@ static void pollPhysicalButtons() {
       pwrDownMs = millis();
       pwrVoiceStarted = false;
     } else if (!pwrVoiceStarted && (millis() - pwrDownMs >= 350)) {
+      // Guard against accidental Voice Recording right after waking from sleep
+      if (wakeVoiceGuardUntilMs != 0 && (long)(millis() - wakeVoiceGuardUntilMs) < 0) {
+        pwrIgnoreUntilRelease = true;
+        pwrDownMs = 0;
+        return;
+      }
       screensaverNoteActivity();
       quickSettingsClose();
       if (gTextInput.isOpen()) gTextInput.close();
@@ -969,14 +1005,23 @@ void setup() {
   otaUpdateBegin();
   screensaverBegin();
   voiceNoteBegin();
-  if (digitalRead(BTN_PIN_POWER) == LOW) pwrIgnoreUntilRelease = true;
+  if (digitalRead(BTN_PIN_POWER) == LOW ||
+      digitalRead(BTN_PIN_UP) == LOW ||
+      digitalRead(BTN_PIN_DOWN) == LOW) {
+    wakeIgnoreBtnsUntilAllUp = true;
+  }
 
-  // Restore previous app screen when waking from Deep Sleep via Power button
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 && rtcWakeMagic == RTC_WAKE_MAGIC) {
+  // Restore previous app screen when waking from Deep Sleep via ANY button (EXT1/EXT0)
+  const auto wakeCause = esp_sleep_get_wakeup_cause();
+  if ((wakeCause == ESP_SLEEP_WAKEUP_EXT0 || wakeCause == ESP_SLEEP_WAKEUP_EXT1) &&
+      rtcWakeMagic == RTC_WAKE_MAGIC) {
+    wakeIgnoreBtnsUntilAllUp = true;
+    wakeVoiceGuardUntilMs = millis() + 2500;
     AppScreen restored = (AppScreen)rtcWakeScreen;
     if (restored != AppScreen::SCREENSAVER && restored <= AppScreen::SUDOKU) {
       gScreen = restored;
-      Serial.printf("[SYS] Woke from Deep Sleep -> restoring screen %u\n", (unsigned)rtcWakeScreen);
+      Serial.printf("[SYS] Woke from Deep Sleep (cause=%d) -> restoring screen %u\n",
+                    (int)wakeCause, (unsigned)rtcWakeScreen);
     }
   }
 

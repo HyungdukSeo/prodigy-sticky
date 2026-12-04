@@ -18,6 +18,8 @@ static void releaseDeepSleepHolds() {
     static_cast<gpio_num_t>(MIC_EN),
     static_cast<gpio_num_t>(BUZZER_PIN),
     static_cast<gpio_num_t>(BTN_PIN_POWER),
+    static_cast<gpio_num_t>(BTN_PIN_UP),
+    static_cast<gpio_num_t>(BTN_PIN_DOWN),
   };
   for (auto p : pins) {
     gpio_hold_dis(p);
@@ -121,7 +123,12 @@ bool HalGPIO::consumeGesture(TouchGesture& gesture, int& x0, int& y0, int& x1, i
 
 void HalGPIO::startDeepSleep(uint64_t timerWakeSec) {
   pinMode(BTN_PIN_POWER, INPUT_PULLUP);
-  while (digitalRead(BTN_PIN_POWER) == LOW) {
+  pinMode(BTN_PIN_UP, INPUT_PULLUP);
+  pinMode(BTN_PIN_DOWN, INPUT_PULLUP);
+  // Wait until ALL physical buttons are released so letting go never re-wakes
+  while (digitalRead(BTN_PIN_POWER) == LOW ||
+         digitalRead(BTN_PIN_UP) == LOW ||
+         digitalRead(BTN_PIN_DOWN) == LOW) {
     delay(30);
   }
   delay(50);
@@ -138,15 +145,24 @@ void HalGPIO::startDeepSleep(uint64_t timerWakeSec) {
   holdOutputPin(MIC_EN, 0);
   holdOutputPin(BUZZER_PIN, 0);
 
-  gpio_num_t wakePin = static_cast<gpio_num_t>(BTN_PIN_POWER);
-  gpio_hold_dis(wakePin);
-  gpio_set_direction(wakePin, GPIO_MODE_INPUT);
-  gpio_pullup_en(wakePin);
-  gpio_pulldown_dis(wakePin);
-  gpio_hold_en(wakePin);
+  // Enable single-press wake from ANY of the 3 physical buttons (Power / Up / Down)
+  const gpio_num_t wakePins[] = {
+    static_cast<gpio_num_t>(BTN_PIN_POWER),
+    static_cast<gpio_num_t>(BTN_PIN_UP),
+    static_cast<gpio_num_t>(BTN_PIN_DOWN),
+  };
+  uint64_t wakeMask = 0;
+  for (auto p : wakePins) {
+    gpio_hold_dis(p);
+    gpio_set_direction(p, GPIO_MODE_INPUT);
+    gpio_pullup_en(p);
+    gpio_pulldown_dis(p);
+    gpio_hold_en(p);
+    wakeMask |= (1ULL << static_cast<uint32_t>(p));
+  }
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  esp_sleep_enable_ext0_wakeup(wakePin, 0);
+  esp_sleep_enable_ext1_wakeup_io(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
   if (timerWakeSec > 0) {
     esp_sleep_enable_timer_wakeup(timerWakeSec * 1000000ULL);
   }
@@ -185,7 +201,8 @@ HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {
 
   if ((wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_POWERON && !usbConnected) ||
       (wakeupCause == ESP_SLEEP_WAKEUP_GPIO && resetReason == ESP_RST_DEEPSLEEP && usbConnected) ||
-      (wakeupCause == ESP_SLEEP_WAKEUP_EXT0 && resetReason == ESP_RST_DEEPSLEEP)) {
+      ((wakeupCause == ESP_SLEEP_WAKEUP_EXT0 || wakeupCause == ESP_SLEEP_WAKEUP_EXT1) &&
+       resetReason == ESP_RST_DEEPSLEEP)) {
     return WakeupReason::PowerButton;
   }
   if (wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_UNKNOWN && usbConnected) {

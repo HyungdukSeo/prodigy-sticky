@@ -509,8 +509,8 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
 
   // Bottom wake prompt
   const char* footer = sleepCover
-                           ? (bat < 10 ? "Low Battery Sleep  -  Press Power to wake"
-                                       : "1m Partial-Refresh Sleep  -  Press Power to wake")
+                           ? (bat < 10 ? "Low Battery Sleep  -  Press any button to wake"
+                                       : "1m Partial-Refresh Sleep  -  Press any button to wake")
                            : "Tap screen or press any button to wake";
   int fw = r.getTextWidth(FONT_SMALL, footer);
   r.drawText(FONT_SMALL, (sw - fw) / 2, sh - 30, footer, tc);
