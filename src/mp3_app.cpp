@@ -316,7 +316,7 @@ static int countMp3InFolder(const std::string& dirPath) {
   return cnt;
 }
 
-static void scanBrowserDir(const std::string& dirPath) {
+static void scanBrowserDir(std::string dirPath) {
   browseDir = dirPath;
   browserItems.clear();
   browserSel = 0;
@@ -574,7 +574,7 @@ static void openCurrentTrackForPlayback(bool autoPlay) {
   Serial.printf("[MP3] Track #%u: %s (%s)\n", (unsigned)trackSeq, path.c_str(), autoPlay ? "PLAY" : "PAUSE");
 }
 
-static void selectFolderAndTrack(const std::string& folderPath, const std::string& chosenFullPath) {
+static void selectFolderAndTrack(std::string folderPath, std::string chosenFullPath) {
   std::vector<Mp3TrackInfo> loaded;
   if (!storageIsSdReady()) return;
 
@@ -907,6 +907,9 @@ static void mp3WifiServerStop() {
 
 static std::string mp3WifiUrl() {
   if (!wifiMgrIsConnected()) return "Wi-Fi Offline";
+  if (tailscaleIsConnected()) {
+    return "http://" + std::string(tailscaleStatusShort()) + ":8082";
+  }
   return "http://" + std::string(WiFi.localIP().toString().c_str()) + ":8082";
 }
 
@@ -1191,11 +1194,17 @@ static void drawWifiQrView(GfxRenderer& r, HalGPIO& gpio) {
   y += 26;
 
   if (wifiMgrIsConnected()) {
-    int qrMax = std::min(sw - 80, sh - y - BOTTOM_BAR_H - 56);
-    if (qrMax > 260) qrMax = 260;
+    int qrMax = std::min(sw - 80, sh - y - BOTTOM_BAR_H - 80);
+    if (qrMax > 250) qrMax = 250;
     if (qrMax >= 100) {
       uiDrawQrCode(r, url.c_str(), sw / 2, y, qrMax);
-      y += qrMax + 12;
+      y += qrMax + 10;
+    }
+    if (tailscaleIsConnected()) {
+      char lanBuf[64];
+      snprintf(lanBuf, sizeof(lanBuf), "LAN: http://%s:8082", WiFi.localIP().toString().c_str());
+      drawCenteredUtf8(r, 10, y, sw - 20, lanBuf, tc, 1);
+      y += 22;
     }
     drawCenteredUtf8(r, 10, y, sw - 20,
                      koreanFontLoaded() ? "폰에 연결된 블루투스 이어폰으로도 재생 가능!"
@@ -1223,12 +1232,7 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
   const int infoY = STATUS_BAR_H + 6;
   if (otaServerIsRunning()) {
     char upMsg[96];
-    if (wifiMgrIsConnected()) {
-      snprintf(upMsg, sizeof(upMsg), "Wi-Fi Upload: http://%s:%u",
-               WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
-    } else {
-      snprintf(upMsg, sizeof(upMsg), "Upload ON: http://%s", otaServerUrlShort().c_str());
-    }
+    snprintf(upMsg, sizeof(upMsg), "Upload ON: http://%s", otaServerUrlShort().c_str());
     uiText(r, FONT_SMALL, 12, infoY, upMsg, sw - 24, tc, EpdFontFamily::BOLD);
   } else {
     drawUtf8Mono(r, 12, infoY,
