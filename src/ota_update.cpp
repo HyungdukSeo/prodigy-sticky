@@ -297,8 +297,11 @@ drop.ondrop = async e => {
 
 function uploadOne(item, idx, total, dir, manualSub){
   return new Promise((resolve, reject) => {
-    const sub = manualSub || item.sub || '';
-    let url = '/upload?name=' + encodeURIComponent(item.file.name) + '&dir=' + encodeURIComponent(dir);
+    const rawSub = (manualSub || item.sub || '');
+    const sub = rawSub.normalize ? rawSub.normalize('NFC') : rawSub;
+    const rawName = item.file.name || 'track.mp3';
+    const fname = rawName.normalize ? rawName.normalize('NFC') : rawName;
+    let url = '/upload?name=' + encodeURIComponent(fname) + '&dir=' + encodeURIComponent(dir);
     if(dir === 'music' && sub) url += '&sub=' + encodeURIComponent(sub);
     const xhr = new XMLHttpRequest();
     const t0 = Date.now();
@@ -1036,12 +1039,22 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     }
 
     while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
-    if (isMusic) {
-      if (!SdMan.exists("/MUSIC")) SdMan.mkdir("/MUSIC");
-      if (dirPath != "/MUSIC" && !SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
-    } else {
-      if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
-      if (!SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
+    auto ensureDir = [&](const std::string& p) -> bool {
+      if (SdMan.exists(p.c_str())) return true;
+      if (SdMan.mkdir(p.c_str())) return true;
+      SdMan.retryBegin();
+      return SdMan.exists(p.c_str()) || SdMan.mkdir(p.c_str());
+    };
+    bool dirOk = isMusic
+                     ? (ensureDir("/MUSIC") && (dirPath == "/MUSIC" || ensureDir(dirPath)))
+                     : (ensureDir("/prodigy") && ensureDir(dirPath));
+    if (!dirOk) {
+      Serial.printf("[OTA-SRV] Failed to create dir: %s\n", dirPath.c_str());
+      char emsg[192];
+      snprintf(emsg, sizeof(emsg), "{\"ok\":false,\"error\":\"Failed to create SD dir: %s\"}", dirPath.c_str());
+      sendHttpResponse(clientFd, 500, "Internal Server Error", "application/json", emsg, strlen(emsg));
+      closeClientClean(false);
+      return;
     }
 
     uploadFileName = fname;
@@ -1050,10 +1063,15 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     SdMan.remove(uploadTmpPath.c_str());
 
     if (!SdMan.openFileForWrite("OTA", uploadTmpPath.c_str(), uploadFile)) {
-      const char* msg = "{\"ok\":false,\"error\":\"Failed to open SD file\"}";
-      sendHttpResponse(clientFd, 500, "Internal Server Error", "application/json", msg, strlen(msg));
-      closeClientClean(false);
-      return;
+      SdMan.retryBegin();
+      if (!SdMan.openFileForWrite("OTA", uploadTmpPath.c_str(), uploadFile)) {
+        Serial.printf("[OTA-SRV] Failed to open SD file: %s\n", uploadTmpPath.c_str());
+        char emsg[256];
+        snprintf(emsg, sizeof(emsg), "{\"ok\":false,\"error\":\"Failed to open SD file: %s\"}", uploadTmpPath.c_str());
+        sendHttpResponse(clientFd, 500, "Internal Server Error", "application/json", emsg, strlen(emsg));
+        closeClientClean(false);
+        return;
+      }
     }
     uploadFileOpen = true;
     uploadExpected = contentLen;
