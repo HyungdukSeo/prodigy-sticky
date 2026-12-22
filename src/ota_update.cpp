@@ -139,6 +139,7 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
   <div id="chosen" class="meta">선택된 파일 없음</div>
   <div class="row" style="margin-top:10px">
     <button id="btn" disabled>Upload to microSD</button>
+    <button id="cancel_btn" type="button" class="del" style="display:none;padding:9px 14px;font-size:0.9rem">중단</button>
     <span id="msg" class="meta"></span>
   </div>
   <div class="bar"><div id="prog"></div></div>
@@ -245,7 +246,7 @@ function pickFiles(fileList, forcedSub){
   updateChosen();
 }
 
-async function collectEntries(items){
+async function collectEntries(roots){
   const res = [];
   async function walk(entry, rootFolder){
     if(entry.isFile){
@@ -263,9 +264,8 @@ async function collectEntries(items){
       }
     }
   }
-  for(const it of items){
-    const ent = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
-    if(ent) await walk(ent, '');
+  for(const ent of roots){
+    await walk(ent, '');
   }
   return res;
 }
@@ -282,18 +282,38 @@ drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = async e => {
   e.preventDefault();
   drop.classList.remove('over');
+  // CRITICAL: Snapshot ALL DataTransfer entries/files SYNCHRONOUSLY before any await,
+  // because browsers clear e.dataTransfer.items immediately after the first await!
+  const fallbackFiles = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+  const roots = [];
   if(document.getElementById('dir').value === 'music' && e.dataTransfer.items && e.dataTransfer.items.length){
-    const walked = await collectEntries(e.dataTransfer.items);
+    for(let i=0; i<e.dataTransfer.items.length; i++){
+      const it = e.dataTransfer.items[i];
+      const ent = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
+      if(ent) roots.push(ent);
+    }
+  }
+  if(roots.length > 0){
+    const walked = await collectEntries(roots);
     if(walked.length > 0){
       queue = walked;
-      if(walked[0].sub && !document.getElementById('music_sub').value.trim()){
-        document.getElementById('music_sub').value = walked[0].sub;
+      const firstSub = walked.find(x => x.sub);
+      if(firstSub && !document.getElementById('music_sub').value.trim()){
+        document.getElementById('music_sub').value = firstSub.sub;
       }
       updateChosen();
       return;
     }
   }
-  pickFiles(e.dataTransfer.files, '');
+  pickFiles(fallbackFiles, '');
+};
+
+let uploadAbort = false;
+let activeXhr = null;
+const cancelBtn = document.getElementById('cancel_btn');
+cancelBtn.onclick = () => {
+  uploadAbort = true;
+  if(activeXhr) activeXhr.abort();
 };
 
 function uploadOne(item, idx, total, dir, manualSub){
@@ -305,6 +325,8 @@ function uploadOne(item, idx, total, dir, manualSub){
     let url = '/upload?name=' + encodeURIComponent(fname) + '&dir=' + encodeURIComponent(dir);
     if(dir === 'music' && sub) url += '&sub=' + encodeURIComponent(sub);
     const xhr = new XMLHttpRequest();
+    activeXhr = xhr;
+    xhr.timeout = 90000;
     const t0 = Date.now();
     xhr.open('POST', url, true);
     xhr.upload.onprogress = e => {
@@ -314,14 +336,17 @@ function uploadOne(item, idx, total, dir, manualSub){
         prog.style.width = overall + '%';
         const sec = Math.max(0.1, (Date.now() - t0)/1000);
         const kbps = (e.loaded / 1024 / sec).toFixed(0);
-        msg.textContent = '[' + (idx+1) + '/' + total + '] ' + item.file.name + ' ' + pct + '% (' + kbps + ' KB/s)';
+        msg.textContent = '[' + (idx+1) + '/' + total + '] ' + fname + ' ' + pct + '% (' + kbps + ' KB/s)';
       }
     };
     xhr.onload = () => {
+      activeXhr = null;
       if(xhr.status === 200) resolve();
       else reject('Error ' + xhr.status + ': ' + xhr.responseText);
     };
-    xhr.onerror = () => reject('Connection error');
+    xhr.onerror = () => { activeXhr = null; reject('Connection error'); };
+    xhr.ontimeout = () => { activeXhr = null; reject('Timeout (90s)'); };
+    xhr.onabort = () => { activeXhr = null; reject('Cancelled'); };
     xhr.send(item.file);
   });
 }
@@ -329,23 +354,47 @@ function uploadOne(item, idx, total, dir, manualSub){
 btn.onclick = async () => {
   if(queue.length === 0) return;
   btn.disabled = true;
+  uploadAbort = false;
+  cancelBtn.style.display = 'inline-block';
   const dir = document.getElementById('dir').value;
   const manualSub = document.getElementById('music_sub').value.trim();
+  const total = queue.length;
   let okCount = 0;
-  try {
-    for(let i=0; i<queue.length; i++){
-      await uploadOne(queue[i], i, queue.length, dir, manualSub);
-      okCount++;
+  const failed = [];
+  for(let i=0; i<total; i++){
+    if(uploadAbort) break;
+    let done = false, lastErr = '';
+    for(let attempt=0; attempt<3 && !done && !uploadAbort; attempt++){
+      try {
+        if(attempt > 0){
+          msg.textContent = '[' + (i+1) + '/' + total + '] 재시도 ' + attempt + '... ' + queue[i].file.name;
+          await new Promise(r => setTimeout(r, 1200));
+        }
+        await uploadOne(queue[i], i, total, dir, manualSub);
+        done = true;
+        okCount++;
+      } catch(err){
+        lastErr = String(err);
+      }
     }
-    prog.style.width = '100%';
+    if(!done && !uploadAbort) failed.push(queue[i].file.name + ' (' + lastErr + ')');
+    // Brief breather so ESP32 LwIP recycles TCP PCB cleanly across 100+ files
+    await new Promise(r => setTimeout(r, 120));
+  }
+  cancelBtn.style.display = 'none';
+  prog.style.width = uploadAbort ? prog.style.width : '100%';
+  if(uploadAbort){
+    msg.textContent = '중단됨 (' + okCount + '/' + total + ' 완료)';
+  } else if(failed.length === 0){
     msg.textContent = okCount + '개 파일 업로드 완료!';
     queue = [];
-    if(dir === 'music') loadMusic();
-    else loadStatus();
-  } catch(err){
-    msg.textContent = '업로드 중단 (' + okCount + '/' + queue.length + ' 완료): ' + err;
+    updateChosen();
+  } else {
+    msg.textContent = okCount + '/' + total + ' 완료, 실패 ' + failed.length + '개: ' + failed.slice(0, 3).join(', ');
   }
-  btn.disabled = false;
+  if(dir === 'music') loadMusic();
+  else loadStatus();
+  btn.disabled = (queue.length === 0);
 };
 
 async function delFile(path){
@@ -758,6 +807,16 @@ static void sendHttpResponse(int fd, int code, const char* statusText,
   sendAllBlocking(fd, hdr, (size_t)hlen);
   if (body && bodyLen > 0) {
     sendAllBlocking(fd, body, bodyLen);
+  }
+  // Signal write-half EOF and briefly wait for client FIN so the browser (not ESP32)
+  // holds TCP TIME_WAIT — preventing LwIP PCB exhaustion across 100+ consecutive uploads!
+  shutdown(fd, SHUT_WR);
+  char drain[64];
+  unsigned long w0 = millis();
+  while (millis() - w0 < 80) {
+    int r = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+    delay(2);
   }
 }
 
@@ -1175,7 +1234,10 @@ static void finishUploadIfComplete() {
   snprintf(smsg, sizeof(smsg), "Received %s (%.1f KB) %s",
            doneName.c_str(), doneBytes / 1024.0f, check.valid ? "- Ready!" : "- INVALID!");
   otaStatus = smsg;
-  gScreenDirty = true;
+  // Avoid triggering 100 E-Ink SPI refreshes during bulk MP3 folder uploads!
+  if (!isMusic || gScreen == AppScreen::OTA_UPDATE) {
+    gScreenDirty = true;
+  }
 }
 
 void otaUpdateBegin() {

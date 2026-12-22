@@ -1221,8 +1221,13 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
 
   const int infoY = STATUS_BAR_H + 6;
   if (otaServerIsRunning()) {
-    char upMsg[80];
-    snprintf(upMsg, sizeof(upMsg), "Upload ON: http://%s", otaServerUrlShort().c_str());
+    char upMsg[96];
+    if (wifiMgrIsConnected()) {
+      snprintf(upMsg, sizeof(upMsg), "Wi-Fi Upload: http://%s:%u",
+               WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
+    } else {
+      snprintf(upMsg, sizeof(upMsg), "Upload ON: http://%s", otaServerUrlShort().c_str());
+    }
     uiText(r, FONT_SMALL, 12, infoY, upMsg, sw - 24, tc, EpdFontFamily::BOLD);
   } else {
     drawUtf8Mono(r, 12, infoY,
@@ -1250,7 +1255,12 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
                      tc, 1);
     if (otaServerIsRunning()) {
       char urlHint[96];
-      snprintf(urlHint, sizeof(urlHint), "http://%s", otaServerUrlShort().c_str());
+      if (wifiMgrIsConnected()) {
+        snprintf(urlHint, sizeof(urlHint), "LAN: http://%s:%u (Fast)",
+                 WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
+      } else {
+        snprintf(urlHint, sizeof(urlHint), "http://%s", otaServerUrlShort().c_str());
+      }
       drawCenteredUtf8(r, 12, listTop + 90, sw - 24, urlHint, tc, 1);
     }
   } else {
