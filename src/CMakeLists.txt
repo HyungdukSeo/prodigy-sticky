@@ -10,5 +10,5 @@ endforeach()
 idf_component_register(
     SRCS ${app_sources}
     INCLUDE_DIRS "."
-    REQUIRES microlink libssh2_esp32 app_update esp_http_client esp-tls mbedtls nvs_flash bt esp_wifi lwip json arduino_tinyusb
+    REQUIRES microlink libssh2_esp32 app_update esp_http_client esp-tls mbedtls nvs_flash bt esp_wifi lwip json
 )

@@ -885,9 +885,9 @@ static void pollSerialCommands() {
         Serial.println("FB_END");
         Serial.flush();
       } else if (serialCmdBuf.startsWith("SD_PUT ")) {
-        // Binary upload over USB serial: "SD_PUT /prodigy/fonts/hangul_16.bin <size>"
+        // Binary upload over USB serial: "SD_PUT /MUSIC/folder/song name.mp3 <size>"
         String rest = serialCmdBuf.substring(7);
-        int sp = rest.indexOf(' ');
+        int sp = rest.lastIndexOf(' ');
         if (sp > 0 && storageIsSdReady()) {
           String path = rest.substring(0, sp);
           size_t expected = (size_t)rest.substring(sp + 1).toInt();

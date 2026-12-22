@@ -5,6 +5,7 @@
 #include "korean_font.h"
 #include "storage_mgr.h"
 #include "wifi_mgr.h"
+#include "tailscale_mgr.h"
 #include "screensaver.h"
 
 #define MINIMP3_IMPLEMENTATION
@@ -1256,12 +1257,15 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
     if (otaServerIsRunning()) {
       char urlHint[96];
       if (wifiMgrIsConnected()) {
-        snprintf(urlHint, sizeof(urlHint), "LAN: http://%s:%u (Fast)",
+        snprintf(urlHint, sizeof(urlHint), "LAN: http://%s:%u",
                  WiFi.localIP().toString().c_str(), OTA_HTTP_PORT);
-      } else {
-        snprintf(urlHint, sizeof(urlHint), "http://%s", otaServerUrlShort().c_str());
+        drawCenteredUtf8(r, 12, listTop + 88, sw - 24, urlHint, tc, 1);
       }
-      drawCenteredUtf8(r, 12, listTop + 90, sw - 24, urlHint, tc, 1);
+      if (tailscaleIsConnected()) {
+        snprintf(urlHint, sizeof(urlHint), "TS: http://%s:%u",
+                 tailscaleStatusShort(), OTA_HTTP_PORT);
+        drawCenteredUtf8(r, 12, listTop + 114, sw - 24, urlHint, tc, 1);
+      }
     }
   } else {
     if (browserSel >= totalRows) browserSel = totalRows - 1;

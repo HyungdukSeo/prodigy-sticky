@@ -8,6 +8,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <SDCardManager.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
@@ -326,10 +327,18 @@ function uploadOne(item, idx, total, dir, manualSub){
     if(dir === 'music' && sub) url += '&sub=' + encodeURIComponent(sub);
     const xhr = new XMLHttpRequest();
     activeXhr = xhr;
-    xhr.timeout = 90000;
     const t0 = Date.now();
+    let lastAct = t0;
+    const stallTimer = setInterval(() => {
+      if(Date.now() - lastAct > 30000){
+        clearInterval(stallTimer);
+        xhr.abort();
+      }
+    }, 2000);
+    const doneWrap = (fn, arg) => { clearInterval(stallTimer); activeXhr = null; fn(arg); };
     xhr.open('POST', url, true);
     xhr.upload.onprogress = e => {
+      lastAct = Date.now();
       if(e.lengthComputable){
         const pct = Math.round(e.loaded * 100 / e.total);
         const overall = Math.round(((idx + e.loaded/e.total) / total) * 100);
@@ -340,13 +349,11 @@ function uploadOne(item, idx, total, dir, manualSub){
       }
     };
     xhr.onload = () => {
-      activeXhr = null;
-      if(xhr.status === 200) resolve();
-      else reject('Error ' + xhr.status + ': ' + xhr.responseText);
+      if(xhr.status === 200) doneWrap(resolve);
+      else doneWrap(reject, 'Error ' + xhr.status + ': ' + xhr.responseText);
     };
-    xhr.onerror = () => { activeXhr = null; reject('Connection error'); };
-    xhr.ontimeout = () => { activeXhr = null; reject('Timeout (90s)'); };
-    xhr.onabort = () => { activeXhr = null; reject('Cancelled'); };
+    xhr.onerror = () => doneWrap(reject, 'Connection error');
+    xhr.onabort = () => doneWrap(reject, uploadAbort ? 'Cancelled' : 'Stalled (30s no data)');
     xhr.send(item.file);
   });
 }
@@ -1302,6 +1309,8 @@ void otaServerStart() {
   if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
   listenFd = fd;
+  // Disable Wi-Fi modem sleep while upload server is ON -> eliminates 100ms DTIM latency!
+  esp_wifi_set_ps(WIFI_PS_NONE);
   Serial.printf("[OTA-SRV] Started on port %u (TS=%s, WiFi=%s)\n",
                 OTA_HTTP_PORT,
                 tailscaleIsConnected() ? tailscaleStatusShort() : "-",
@@ -1315,6 +1324,7 @@ void otaServerStop() {
   if (listenFd >= 0) {
     close(listenFd);
     listenFd = -1;
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     Serial.println("[OTA-SRV] Stopped");
   }
   if (uploadBuf) {
@@ -1342,6 +1352,8 @@ void otaUpdateLoop() {
     if (cfd >= 0) {
       int one = 1;
       setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      int rcvBuf = 32768;
+      setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
       int flags = fcntl(cfd, F_GETFL, 0);
       if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
       clientFd = cfd;
@@ -1353,8 +1365,8 @@ void otaUpdateLoop() {
     return;
   }
 
-  // Timeout stale client connections (35s idle)
-  if (millis() - clientLastActivityMs > 35000) {
+  // Timeout stale client connections (25s with zero bytes received)
+  if (millis() - clientLastActivityMs > 25000) {
     Serial.println("[OTA-SRV] Client timed out");
     if (clientState == HttpClientState::STREAM_UPLOAD) {
       otaStatus = "Upload timed out (aborted)";
