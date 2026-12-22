@@ -6,6 +6,7 @@
 #include "wifi_mgr.h"
 #include "notes_app.h"
 #include "mp3_app.h"
+#include "ota_update.h"
 #include "korean_font.h"
 
 #include <Arduino.h>
@@ -204,6 +205,13 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
       }
     }
 
+    // While an HTTP SD upload is actively streaming, defer clock/photo redraws
+    // so E-Ink/SD never contend on SPI2 mid-transfer.
+    if (otaServerIsReceiving()) {
+      lastActivityMs = now;
+      return false;
+    }
+
     // Track changed while locked -> differential FAST_REFRESH updates ONLY the changed track area!
     if (mp3ConsumeTrackChanged()) {
       gScreenDirty = true;
@@ -235,8 +243,8 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
     return false;
   }
 
-  // Never auto-lock or auto-sleep while MP3 playback is active!
-  if (mp3IsPlaying()) {
+  // Never auto-lock or auto-sleep while MP3 playback or Wireless SD Upload Server is active!
+  if (mp3IsPlaying() || otaServerIsRunning()) {
     lastActivityMs = now;
     return false;
   }

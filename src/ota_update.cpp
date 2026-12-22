@@ -4,6 +4,7 @@
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
 #include "terminal_app.h"
+#include "screensaver.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -73,7 +74,7 @@ static size_t uploadExpected = 0;
 static size_t uploadReceived = 0;
 static int uploadLastPctDrawn = -20;
 
-static constexpr size_t UPLOAD_BUF_CAP = 32768;
+static constexpr size_t UPLOAD_BUF_CAP = 131072;  // 128KB PSRAM absorb buffer for smooth Wi-Fi/TS uploads
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufCap = 0;
 static size_t uploadBufUsed = 0;
@@ -1284,13 +1285,14 @@ void otaUpdateLoop() {
       clientFd = cfd;
       clientState = HttpClientState::READ_HEADERS;
       clientLastActivityMs = millis();
+      screensaverNoteActivity();
       reqHeaderBuf.clear();
     }
     return;
   }
 
-  // Timeout stale client connections (20s idle)
-  if (millis() - clientLastActivityMs > 20000) {
+  // Timeout stale client connections (35s idle)
+  if (millis() - clientLastActivityMs > 35000) {
     Serial.println("[OTA-SRV] Client timed out");
     if (clientState == HttpClientState::STREAM_UPLOAD) {
       otaStatus = "Upload timed out (aborted)";
@@ -1339,9 +1341,10 @@ void otaUpdateLoop() {
       int n = recv(clientFd, uploadBuf + uploadBufUsed, want, 0);
       if (n > 0) {
         clientLastActivityMs = millis();
+        screensaverNoteActivity();
         uploadBufUsed += (size_t)n;
         uploadReceived += (size_t)n;
-        if (!gRenderer.isRefreshing() && (uploadBufUsed >= 16384 || uploadReceived >= uploadExpected)) {
+        if (!gRenderer.isRefreshing() && (uploadBufUsed >= 32768 || uploadReceived >= uploadExpected)) {
           flushUploadBufToSd();
         }
       } else if (n == 0) {
