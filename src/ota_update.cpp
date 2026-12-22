@@ -80,63 +80,85 @@ static size_t uploadBufUsed = 0;
 
 // --- Embedded Web UI HTML (served at GET /) ---
 static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
-<html lang="en">
+<html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Prodigy Sticky SD Upload</title>
 <style>
-  body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;max-width:680px;margin:24px auto;padding:0 16px}
+  body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;max-width:720px;margin:20px auto;padding:0 16px}
   h1{font-size:1.35rem;margin-bottom:6px}
   .card{background:#1c1c1e;border:1px solid #333;border-radius:10px;padding:16px;margin:14px 0}
-  .meta{color:#aaa;font-size:0.9rem;line-height:1.5}
-  .drop{border:2px dashed #555;border-radius:10px;padding:24px;text-align:center;cursor:pointer;margin:12px 0}
+  .meta{color:#aaa;font-size:0.88rem;line-height:1.5}
+  .drop{border:2px dashed #555;border-radius:10px;padding:22px;text-align:center;cursor:pointer;margin:12px 0;transition:all .15s}
   .drop.over{border-color:#4da3ff;background:#1a2736}
-  button{background:#2d7ff9;color:#fff;border:0;border-radius:7px;padding:9px 16px;font-size:0.95rem;cursor:pointer}
+  button{background:#2d7ff9;color:#fff;border:0;border-radius:7px;padding:9px 15px;font-size:0.92rem;cursor:pointer}
   button:disabled{opacity:0.45;cursor:not-allowed}
+  button.sec{background:#333}
   button.del{background:#a33;padding:5px 10px;font-size:0.8rem}
-  select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:7px 10px}
+  select,input[type=text],input[type=password]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px 10px;font-size:0.92rem}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+  .chip{background:#2c2c2e;color:#ddd;border:1px solid #444;border-radius:14px;padding:3px 10px;font-size:0.8rem;cursor:pointer}
+  .chip:hover{border-color:#4da3ff;color:#fff}
   .bar{height:10px;background:#333;border-radius:5px;overflow:hidden;margin-top:10px}
   .bar>div{height:100%;width:0%;background:#34c759;transition:width .15s}
-  table{width:100%;border-collapse:collapse;font-size:0.9rem}
-  td,th{text-align:left;padding:8px 6px;border-bottom:1px solid #2c2c2e}
+  table{width:100%;border-collapse:collapse;font-size:0.88rem}
+  td,th{text-align:left;padding:7px 6px;border-bottom:1px solid #2c2c2e}
   .ok{color:#34c759}.bad{color:#ff5f56}.tag{background:#2c2c2e;padding:2px 6px;border-radius:4px;font-size:0.78rem}
 </style>
 </head>
 <body>
-<h1>Prodigy Sticky — Wireless SD Upload</h1>
+<h1>Prodigy Sticky &mdash; Wireless SD Upload</h1>
 <div class="card meta" id="info">Loading device status...</div>
 
 <div class="card">
-  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-    <label>Destination:
-      <select id="dir">
+  <div class="row">
+    <label><b>Destination:</b>
+      <select id="dir" onchange="onDirChange()">
+        <option value="music">MP3 Music (/MUSIC/폴더명/*.mp3)</option>
         <option value="updates">Firmware Update (/prodigy/updates/)</option>
         <option value="apps">SD Apps Sideload (/apps/)</option>
         <option value="photos">Screensaver Photo (/prodigy/photos/*.bmp)</option>
       </select>
     </label>
   </div>
-  <div class="drop" id="drop">
-    Click or drop <b>firmware.bin</b> (or <b>.bmp</b> for Photos) here
-    <input type="file" id="file" accept=".bin,.BIN,.bmp,.BMP" style="display:none">
+  <div id="music_opts" style="margin-top:10px">
+    <div class="row">
+      <input id="music_sub" type="text" placeholder="폴더명 (예: K-Pop, 출근길 — 비우면 /MUSIC 루트)" style="flex:1;min-width:220px">
+      <button type="button" class="sec" onclick="document.getElementById('dirpick').click()">폴더 통째로 선택</button>
+      <input type="file" id="dirpick" webkitdirectory directory multiple style="display:none">
+    </div>
+    <div class="chips" id="folder_chips"></div>
   </div>
-  <div id="chosen" class="meta">No file selected</div>
-  <div style="margin-top:10px">
+  <div class="drop" id="drop">
+    <span id="drop_lbl">여기를 클릭하거나 <b>.mp3 파일 여러 개 / 폴더째</b> 드래그&amp;드롭하세요</span>
+    <input type="file" id="file" multiple accept=".mp3,.MP3,.bin,.BIN,.bmp,.BMP" style="display:none">
+  </div>
+  <div id="chosen" class="meta">선택된 파일 없음</div>
+  <div class="row" style="margin-top:10px">
     <button id="btn" disabled>Upload to microSD</button>
-    <span id="msg" class="meta" style="margin-left:10px"></span>
+    <span id="msg" class="meta"></span>
   </div>
   <div class="bar"><div id="prog"></div></div>
 </div>
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-    <b>Files on microSD</b>
-    <button onclick="loadStatus()" style="background:#333;padding:5px 10px;font-size:0.82rem">Refresh</button>
+    <b>MP3 Music Library (/MUSIC)</b>
+    <button class="sec" onclick="loadMusic()" style="padding:5px 10px;font-size:0.82rem">Refresh</button>
+  </div>
+  <table><thead><tr><th>Folder</th><th>Track</th><th>Size</th><th></th></tr></thead>
+  <tbody id="music_list"><tr><td colspan="4" class="meta">Loading...</td></tr></tbody></table>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <b>Firmware &amp; SD Apps (.bin)</b>
+    <button class="sec" onclick="loadStatus()" style="padding:5px 10px;font-size:0.82rem">Refresh</button>
   </div>
   <table><thead><tr><th>File</th><th>Info</th><th>Size</th><th></th></tr></thead>
   <tbody id="list"><tr><td colspan="4" class="meta">Loading...</td></tr></tbody></table>
-  <p class="meta" style="margin-top:10px">After upload, open <b>Settings &rarr; Firmware Update</b> on Prodigy Sticky and tap <b>Update</b>.</p>
 </div>
 
 <div class="card">
@@ -148,9 +170,9 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
       <option value="gemini">Google Gemini 2.5 Flash (Audio Direct)</option>
       <option value="custom">Custom Whisper Server (e.g. Tailscale PC)</option>
     </select>
-    <input id="stt_key" type="password" placeholder="API Key (leave blank to keep existing)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
-    <input id="stt_url" type="text" placeholder="Custom URL (optional, e.g. http://100.x.y.z:8000/v1/audio/transcriptions)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
-    <input id="stt_model" type="text" placeholder="Model override (optional, blank = default)" style="background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px">
+    <input id="stt_key" type="password" placeholder="API Key (leave blank to keep existing)">
+    <input id="stt_url" type="text" placeholder="Custom URL (optional, e.g. http://100.x.y.z:8000/v1/audio/transcriptions)">
+    <input id="stt_model" type="text" placeholder="Model override (optional, blank = default)">
     <div>
       <button onclick="saveStt()">Save STT Config</button>
       <span id="stt_msg" class="meta" style="margin-left:10px"></span>
@@ -159,62 +181,174 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
 </div>
 
 <script>
-let selectedFile = null;
+let queue = []; // [{file, sub}]
 const drop = document.getElementById('drop');
 const fin = document.getElementById('file');
+const dirpick = document.getElementById('dirpick');
 const btn = document.getElementById('btn');
 const msg = document.getElementById('msg');
 const prog = document.getElementById('prog');
 
-function pickFile(f){
-  if(!f) return;
-  selectedFile = f;
-  document.getElementById('chosen').textContent = f.name + ' (' + (f.size/1024).toFixed(1) + ' KB)';
+function esc(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function onDirChange(){
+  const d = document.getElementById('dir').value;
+  const isM = (d === 'music');
+  document.getElementById('music_opts').style.display = isM ? 'block' : 'none';
+  document.getElementById('drop_lbl').innerHTML = isM
+    ? '여기를 클릭하거나 <b>.mp3 파일 여러 개 / 폴더째</b> 드래그&amp;드롭하세요'
+    : '클릭하거나 <b>firmware.bin</b> (또는 Photos용 <b>.bmp</b>) 파일을 드롭하세요';
+  fin.accept = isM ? '.mp3,.MP3' : (d === 'photos' ? '.bmp,.BMP' : '.bin,.BIN');
+  fin.multiple = isM;
+  queue = [];
+  updateChosen();
+}
+
+function updateChosen(){
+  if(queue.length === 0){
+    document.getElementById('chosen').textContent = '선택된 파일 없음';
+    btn.disabled = true;
+    return;
+  }
+  const totalKB = queue.reduce((a,x)=>a+x.file.size,0)/1024;
+  if(queue.length === 1){
+    document.getElementById('chosen').textContent = queue[0].file.name + ' (' + totalKB.toFixed(1) + ' KB)';
+  } else {
+    document.getElementById('chosen').textContent = queue.length + '개 파일 선택됨 (총 ' + (totalKB/1024).toFixed(2) + ' MB)';
+  }
   btn.disabled = false;
   msg.textContent = '';
   prog.style.width = '0%';
 }
+
+function pickFiles(fileList, forcedSub){
+  const d = document.getElementById('dir').value;
+  queue = [];
+  let autoFolder = '';
+  for(const f of fileList){
+    if(f.name.startsWith('.')) continue;
+    if(d === 'music' && !/\.mp3$/i.test(f.name)) continue;
+    let sub = forcedSub || '';
+    if(!sub && f.webkitRelativePath){
+      const parts = f.webkitRelativePath.split('/');
+      if(parts.length >= 2) sub = parts[0];
+    }
+    if(!autoFolder && sub) autoFolder = sub;
+    queue.push({file: f, sub});
+  }
+  if(d === 'music' && autoFolder && !document.getElementById('music_sub').value.trim()){
+    document.getElementById('music_sub').value = autoFolder;
+  }
+  updateChosen();
+}
+
+async function collectEntries(items){
+  const res = [];
+  async function walk(entry, rootFolder){
+    if(entry.isFile){
+      await new Promise(r => entry.file(f => {
+        if(!f.name.startsWith('.') && /\.mp3$/i.test(f.name)) res.push({file:f, sub:rootFolder});
+        r();
+      }, () => r()));
+    } else if(entry.isDirectory){
+      const rd = entry.createReader();
+      const folderName = rootFolder || entry.name;
+      while(true){
+        const batch = await new Promise(r => rd.readEntries(r, () => r([])));
+        if(!batch || batch.length === 0) break;
+        for(const child of batch) await walk(child, folderName);
+      }
+    }
+  }
+  for(const it of items){
+    const ent = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
+    if(ent) await walk(ent, '');
+  }
+  return res;
+}
+
 drop.onclick = () => fin.click();
-fin.onchange = () => pickFile(fin.files[0]);
+fin.onchange = () => pickFiles(fin.files, '');
+dirpick.onchange = () => {
+  document.getElementById('dir').value = 'music';
+  onDirChange();
+  pickFiles(dirpick.files, '');
+};
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); pickFile(e.dataTransfer.files[0]); };
+drop.ondrop = async e => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  if(document.getElementById('dir').value === 'music' && e.dataTransfer.items && e.dataTransfer.items.length){
+    const walked = await collectEntries(e.dataTransfer.items);
+    if(walked.length > 0){
+      queue = walked;
+      if(walked[0].sub && !document.getElementById('music_sub').value.trim()){
+        document.getElementById('music_sub').value = walked[0].sub;
+      }
+      updateChosen();
+      return;
+    }
+  }
+  pickFiles(e.dataTransfer.files, '');
+};
 
-btn.onclick = () => {
-  if(!selectedFile) return;
+function uploadOne(item, idx, total, dir, manualSub){
+  return new Promise((resolve, reject) => {
+    const sub = manualSub || item.sub || '';
+    let url = '/upload?name=' + encodeURIComponent(item.file.name) + '&dir=' + encodeURIComponent(dir);
+    if(dir === 'music' && sub) url += '&sub=' + encodeURIComponent(sub);
+    const xhr = new XMLHttpRequest();
+    const t0 = Date.now();
+    xhr.open('POST', url, true);
+    xhr.upload.onprogress = e => {
+      if(e.lengthComputable){
+        const pct = Math.round(e.loaded * 100 / e.total);
+        const overall = Math.round(((idx + e.loaded/e.total) / total) * 100);
+        prog.style.width = overall + '%';
+        const sec = Math.max(0.1, (Date.now() - t0)/1000);
+        const kbps = (e.loaded / 1024 / sec).toFixed(0);
+        msg.textContent = '[' + (idx+1) + '/' + total + '] ' + item.file.name + ' ' + pct + '% (' + kbps + ' KB/s)';
+      }
+    };
+    xhr.onload = () => {
+      if(xhr.status === 200) resolve();
+      else reject('Error ' + xhr.status + ': ' + xhr.responseText);
+    };
+    xhr.onerror = () => reject('Connection error');
+    xhr.send(item.file);
+  });
+}
+
+btn.onclick = async () => {
+  if(queue.length === 0) return;
   btn.disabled = true;
   const dir = document.getElementById('dir').value;
-  const url = '/upload?name=' + encodeURIComponent(selectedFile.name) + '&dir=' + encodeURIComponent(dir);
-  const xhr = new XMLHttpRequest();
-  const t0 = Date.now();
-  xhr.open('POST', url, true);
-  xhr.upload.onprogress = e => {
-    if(e.lengthComputable){
-      const pct = Math.round(e.loaded * 100 / e.total);
-      prog.style.width = pct + '%';
-      const sec = Math.max(0.1, (Date.now() - t0)/1000);
-      const kbps = (e.loaded / 1024 / sec).toFixed(0);
-      msg.textContent = pct + '% (' + kbps + ' KB/s)';
+  const manualSub = document.getElementById('music_sub').value.trim();
+  let okCount = 0;
+  try {
+    for(let i=0; i<queue.length; i++){
+      await uploadOne(queue[i], i, queue.length, dir, manualSub);
+      okCount++;
     }
-  };
-  xhr.onload = () => {
-    btn.disabled = false;
-    if(xhr.status === 200){
-      prog.style.width = '100%';
-      msg.textContent = 'Upload complete! Tap Update on Sticky.';
-      loadStatus();
-    } else {
-      msg.textContent = 'Error ' + xhr.status + ': ' + xhr.responseText;
-    }
-  };
-  xhr.onerror = () => { btn.disabled = false; msg.textContent = 'Connection error'; };
-  xhr.send(selectedFile);
+    prog.style.width = '100%';
+    msg.textContent = okCount + '개 파일 업로드 완료!';
+    queue = [];
+    if(dir === 'music') loadMusic();
+    else loadStatus();
+  } catch(err){
+    msg.textContent = '업로드 중단 (' + okCount + '/' + queue.length + ' 완료): ' + err;
+  }
+  btn.disabled = false;
 };
 
 async function delFile(path){
   if(!confirm('Delete ' + path + '?')) return;
   await fetch('/delete?path=' + encodeURIComponent(path), {method:'POST'});
-  loadStatus();
+  if(path.startsWith('/MUSIC/')) loadMusic();
+  else loadStatus();
 }
 
 async function saveStt(){
@@ -230,6 +364,43 @@ async function saveStt(){
   loadStatus();
 }
 
+async function loadMusic(){
+  try{
+    const r = await fetch('/music');
+    const d = await r.json();
+    const chips = document.getElementById('folder_chips');
+    chips.innerHTML = '';
+    (d.folders || []).forEach(fn => {
+      const b = document.createElement('span');
+      b.className = 'chip';
+      b.textContent = fn;
+      b.onclick = () => { document.getElementById('music_sub').value = fn; };
+      chips.appendChild(b);
+    });
+    const tb = document.getElementById('music_list');
+    if(!d.tracks || d.tracks.length === 0){
+      tb.innerHTML = '<tr><td colspan="4" class="meta">/MUSIC 폴더가 비어있습니다. 위에서 MP3를 업로드하세요.</td></tr>';
+      return;
+    }
+    tb.innerHTML = '';
+    d.tracks.forEach(t => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td><span class="tag">' + esc(t.folder || '/') + '</span></td>' +
+                     '<td><b>' + esc(t.name) + '</b></td>' +
+                     '<td>' + (t.size/1024/1024).toFixed(2) + ' MB</td>' +
+                     '<td></td>';
+      const del = document.createElement('button');
+      del.className = 'del';
+      del.textContent = 'Del';
+      del.onclick = () => delFile(t.path);
+      tr.lastChild.appendChild(del);
+      tb.appendChild(tr);
+    });
+  }catch(e){
+    document.getElementById('music_list').innerHTML = '<tr><td colspan="4" class="meta">Load error: ' + esc(e) + '</td></tr>';
+  }
+}
+
 async function loadStatus(){
   try{
     const r = await fetch('/status');
@@ -239,28 +410,37 @@ async function loadStatus(){
     if(d.stt_model !== undefined) document.getElementById('stt_model').value = d.stt_model;
     document.getElementById('stt_msg').textContent = d.stt_key_set ? 'API Key: Configured' : 'API Key: Not Set';
     document.getElementById('info').innerHTML =
-      '<b>Version:</b> ' + d.version + ' &nbsp;|&nbsp; <b>Slot:</b> ' + d.slot +
+      '<b>Version:</b> ' + esc(d.version) + ' &nbsp;|&nbsp; <b>Slot:</b> ' + esc(d.slot) +
       ' &nbsp;|&nbsp; <b>SD:</b> ' + (d.sd_ready ? '<span class="ok">Ready</span>' : '<span class="bad">Missing</span>') +
-      '<br><b>Tailscale:</b> ' + (d.ts_ip || 'Disconnected') + ' &nbsp;|&nbsp; <b>Wi-Fi:</b> ' + (d.wifi_ip || 'Disconnected');
+      '<br><b>Tailscale:</b> ' + esc(d.ts_ip || 'Disconnected') + ' &nbsp;|&nbsp; <b>Wi-Fi:</b> ' + esc(d.wifi_ip || 'Disconnected');
     const tb = document.getElementById('list');
     if(!d.files || d.files.length === 0){
       tb.innerHTML = '<tr><td colspan="4" class="meta">No .bin files on microSD yet.</td></tr>';
       return;
     }
-    tb.innerHTML = d.files.map(f => {
+    tb.innerHTML = '';
+    d.files.forEach(f => {
       const badge = f.valid ? (f.merged ? '<span class="tag ok">MERGED</span>' : '<span class="tag ok">APP</span>')
                             : '<span class="tag bad">INVALID</span>';
-      const detail = f.valid ? (f.app_ver + ' (' + f.app_date + ')') : 'Not ESP32-S3 app';
-      return '<tr><td><b>' + f.name + '</b><br><span class="meta">' + f.path + '</span></td>' +
-             '<td>' + badge + ' ' + detail + '</td>' +
-             '<td>' + (f.size/1024).toFixed(1) + ' KB</td>' +
-             '<td><button class="del" onclick="delFile(\'' + f.path + '\')">Del</button></td></tr>';
-    }).join('');
+      const detail = f.valid ? (esc(f.app_ver) + ' (' + esc(f.app_date) + ')') : 'Not ESP32-S3 app';
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td><b>' + esc(f.name) + '</b><br><span class="meta">' + esc(f.path) + '</span></td>' +
+                     '<td>' + badge + ' ' + detail + '</td>' +
+                     '<td>' + (f.size/1024).toFixed(1) + ' KB</td><td></td>';
+      const del = document.createElement('button');
+      del.className = 'del';
+      del.textContent = 'Del';
+      del.onclick = () => delFile(f.path);
+      tr.lastChild.appendChild(del);
+      tb.appendChild(tr);
+    });
   }catch(e){
     document.getElementById('info').textContent = 'Failed to load status: ' + e;
   }
 }
+onDirChange();
 loadStatus();
+loadMusic();
 </script>
 </body>
 </html>)HTML";
@@ -412,6 +592,109 @@ static std::string queryParam(const std::string& query, const char* key) {
     pos = amp + 1;
   }
   return "";
+}
+
+static std::string sanitizeMusicName(const std::string& raw, bool isMp3File) {
+  std::string base = raw;
+  size_t sl = base.find_last_of("/\\");
+  if (sl != std::string::npos) base = base.substr(sl + 1);
+
+  // Preserve UTF-8 (Korean, etc.) while stripping FAT32 illegal characters & control chars
+  std::string clean;
+  clean.reserve(base.size());
+  for (unsigned char uc : base) {
+    if (uc < 0x20 || uc == 0x7F) continue;
+    if (uc == '\\' || uc == '/' || uc == ':' || uc == '*' ||
+        uc == '?' || uc == '"' || uc == '<' || uc == '>' || uc == '|') {
+      continue;
+    }
+    clean.push_back((char)uc);
+  }
+  while (!clean.empty() && (clean.front() == ' ' || clean.front() == '.')) clean.erase(clean.begin());
+  while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+
+  // Safely cap UTF-8 length (~110 bytes) without splitting a multibyte character
+  if (clean.size() > 110) {
+    size_t cut = 110;
+    while (cut > 0 && ((unsigned char)clean[cut] & 0xC0) == 0x80) cut--;
+    clean.resize(cut);
+  }
+  if (clean.empty()) return isMp3File ? "track.mp3" : "";
+  if (isMp3File) {
+    bool hasExt = (clean.size() >= 4) &&
+                  (strcasecmp(clean.c_str() + clean.size() - 4, ".mp3") == 0);
+    if (!hasExt) clean += ".mp3";
+  }
+  return clean;
+}
+
+static std::string buildMusicJson() {
+  while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+  cJSON* root = cJSON_CreateObject();
+  cJSON* folders = cJSON_CreateArray();
+  cJSON* tracks = cJSON_CreateArray();
+
+  if (storageIsSdReady()) {
+    if (!SdMan.exists("/MUSIC")) SdMan.mkdir("/MUSIC");
+    FsFile dir;
+    if (SdMan.openFileForRead("OTA", "/MUSIC", dir)) {
+      FsFile ent;
+      char nb[128];
+      int totalTracks = 0;
+      while (ent.openNext(&dir, O_RDONLY) && totalTracks < 200) {
+        ent.getName(nb, sizeof(nb));
+        std::string name = nb;
+        if (name.empty() || name[0] == '.') { ent.close(); continue; }
+        if (ent.isDir()) {
+          cJSON_AddItemToArray(folders, cJSON_CreateString(name.c_str()));
+          std::string subPath = "/MUSIC/" + name;
+          FsFile sub;
+          if (SdMan.openFileForRead("OTA", subPath.c_str(), sub)) {
+            FsFile f;
+            char fnb[128];
+            while (f.openNext(&sub, O_RDONLY) && totalTracks < 200) {
+              if (!f.isDir()) {
+                f.getName(fnb, sizeof(fnb));
+                std::string fn = fnb;
+                if (fn.size() > 4 && fn[0] != '.' &&
+                    strcasecmp(fn.c_str() + fn.size() - 4, ".mp3") == 0) {
+                  cJSON* it = cJSON_CreateObject();
+                  cJSON_AddStringToObject(it, "folder", name.c_str());
+                  cJSON_AddStringToObject(it, "name", fn.c_str());
+                  std::string fp = subPath + "/" + fn;
+                  cJSON_AddStringToObject(it, "path", fp.c_str());
+                  cJSON_AddNumberToObject(it, "size", (double)f.fileSize());
+                  cJSON_AddItemToArray(tracks, it);
+                  totalTracks++;
+                }
+              }
+              f.close();
+            }
+            sub.close();
+          }
+        } else if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".mp3") == 0) {
+          cJSON* it = cJSON_CreateObject();
+          cJSON_AddStringToObject(it, "folder", "");
+          cJSON_AddStringToObject(it, "name", name.c_str());
+          std::string fp = "/MUSIC/" + name;
+          cJSON_AddStringToObject(it, "path", fp.c_str());
+          cJSON_AddNumberToObject(it, "size", (double)ent.fileSize());
+          cJSON_AddItemToArray(tracks, it);
+          totalTracks++;
+        }
+        ent.close();
+      }
+      dir.close();
+    }
+  }
+
+  cJSON_AddItemToObject(root, "folders", folders);
+  cJSON_AddItemToObject(root, "tracks", tracks);
+  char* printed = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  std::string res = printed ? printed : "{}";
+  if (printed) free(printed);
+  return res;
 }
 
 static std::string sanitizeUploadFilename(const std::string& raw, bool isPhoto) {
@@ -649,6 +932,13 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     return;
   }
 
+  if (method == "GET" && path == "/music") {
+    std::string js = buildMusicJson();
+    sendHttpResponse(clientFd, 200, "OK", "application/json", js.c_str(), js.size());
+    closeClientClean(false);
+    return;
+  }
+
   if (method == "POST" && path == "/stt_config") {
     std::string p = queryParam(query, "provider");
     std::string k = queryParam(query, "key");
@@ -678,7 +968,9 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
 
   if (method == "POST" && path == "/delete") {
     std::string delPath = queryParam(query, "path");
-    bool allowed = (delPath.rfind("/prodigy/updates/", 0) == 0 || delPath.rfind("/apps/", 0) == 0) &&
+    bool allowed = (delPath.rfind("/prodigy/updates/", 0) == 0 ||
+                    delPath.rfind("/apps/", 0) == 0 ||
+                    delPath.rfind("/MUSIC/", 0) == 0) &&
                    delPath.find("..") == std::string::npos;
     if (!allowed || !storageIsSdReady()) {
       const char* msg = "{\"ok\":false,\"error\":\"Invalid path\"}";
@@ -688,7 +980,16 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     }
     while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
     bool removed = SdMan.remove(delPath.c_str());
-    otaUpdateRefreshList();
+    // If deleting a file inside /MUSIC/<subfolder>/ left the subfolder empty, tidy it up
+    if (removed && delPath.rfind("/MUSIC/", 0) == 0) {
+      size_t sl = delPath.find_last_of('/');
+      if (sl != std::string::npos && sl > 6) {
+        std::string par = delPath.substr(0, sl);
+        SdMan.rmdir(par.c_str());  // rmdir only succeeds if directory is empty
+      }
+    } else {
+      otaUpdateRefreshList();
+    }
     gScreenDirty = true;
     char msg[64];
     snprintf(msg, sizeof(msg), "{\"ok\":%s}", removed ? "true" : "false");
@@ -704,23 +1005,44 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
       closeClientClean(false);
       return;
     }
-    if (contentLen < 1024 || contentLen > 8 * 1024 * 1024) {
-      const char* msg = "{\"ok\":false,\"error\":\"Invalid file size (1KB..8MB)\"}";
+
+    std::string dirArg = queryParam(query, "dir");
+    std::string nameArg = queryParam(query, "name");
+    std::string subArg = queryParam(query, "sub");
+    bool isPhoto = (dirArg == "photos");
+    bool isMusic = (dirArg == "music");
+    size_t minBytes = isMusic ? 256 : 1024;
+    size_t maxBytes = isMusic ? (32 * 1024 * 1024) : (8 * 1024 * 1024);
+    if (contentLen < minBytes || contentLen > maxBytes) {
+      const char* msg = isMusic ? "{\"ok\":false,\"error\":\"Invalid MP3 size (256B..32MB)\"}"
+                                : "{\"ok\":false,\"error\":\"Invalid file size (1KB..8MB)\"}";
       sendHttpResponse(clientFd, 400, "Bad Request", "application/json", msg, strlen(msg));
       closeClientClean(false);
       return;
     }
 
-    std::string dirArg = queryParam(query, "dir");
-    std::string nameArg = queryParam(query, "name");
-    bool isPhoto = (dirArg == "photos");
-    std::string fname = sanitizeUploadFilename(nameArg, isPhoto);
-    std::string dirPath = isPhoto ? "/prodigy/photos"
-                                  : ((dirArg == "apps") ? "/apps" : "/prodigy/updates");
+    std::string fname = isMusic ? sanitizeMusicName(nameArg, true)
+                                : sanitizeUploadFilename(nameArg, isPhoto);
+    std::string dirPath;
+    if (isMusic) {
+      std::string subClean = sanitizeMusicName(subArg, false);
+      dirPath = subClean.empty() ? "/MUSIC" : ("/MUSIC/" + subClean);
+    } else if (isPhoto) {
+      dirPath = "/prodigy/photos";
+    } else if (dirArg == "apps") {
+      dirPath = "/apps";
+    } else {
+      dirPath = "/prodigy/updates";
+    }
 
     while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
-    if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
-    if (!SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
+    if (isMusic) {
+      if (!SdMan.exists("/MUSIC")) SdMan.mkdir("/MUSIC");
+      if (dirPath != "/MUSIC" && !SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
+    } else {
+      if (!SdMan.exists("/prodigy")) SdMan.mkdir("/prodigy");
+      if (!SdMan.exists(dirPath.c_str())) SdMan.mkdir(dirPath.c_str());
+    }
 
     uploadFileName = fname;
     uploadFinalPath = dirPath + "/" + fname;
@@ -791,15 +1113,19 @@ static void finishUploadIfComplete() {
 
   UpdateBinEntry check;
   bool isPhoto = (uploadFinalPath.rfind("/prodigy/photos/", 0) == 0);
-  if (renamed && !isPhoto) {
+  bool isMusic = (uploadFinalPath.rfind("/MUSIC/", 0) == 0);
+  if (renamed && !isPhoto && !isMusic) {
     inspectBinFile(uploadFinalPath, uploadFileName,
                    uploadFinalPath.rfind("/apps/", 0) == 0 ? "apps" : "updates", check);
   } else if (renamed && isPhoto) {
     check.valid = true;
     check.appVer = "BMP Photo";
+  } else if (renamed && isMusic) {
+    check.valid = true;
+    check.appVer = "MP3 Audio";
   }
 
-  char resp[256];
+  char resp[320];
   snprintf(resp, sizeof(resp),
            "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%u,\"valid\":%s,\"merged\":%s,\"app_ver\":\"%s\"}",
            renamed ? "true" : "false",
@@ -819,10 +1145,12 @@ static void finishUploadIfComplete() {
   size_t doneBytes = uploadReceived;
   closeClientClean(false);
 
-  otaUpdateRefreshList();
-  // Auto-select the newly uploaded file
-  for (int i = 0; i < (int)updateFiles.size(); i++) {
-    if (updateFiles[i].filename == doneName) { updateSel = i; break; }
+  if (!isMusic) {
+    otaUpdateRefreshList();
+    // Auto-select the newly uploaded file
+    for (int i = 0; i < (int)updateFiles.size(); i++) {
+      if (updateFiles[i].filename == doneName) { updateSel = i; break; }
+    }
   }
   char smsg[96];
   snprintf(smsg, sizeof(smsg), "Received %s (%.1f KB) %s",

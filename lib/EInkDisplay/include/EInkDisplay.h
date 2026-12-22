@@ -75,11 +75,11 @@ class EInkDisplay {
   // Pin configuration
   int8_t _sclk, _mosi, _cs, _dc, _rst, _busy;
 
-  // Frame buffer (statically allocated)
-  uint8_t frameBuffer0[BUFFER_SIZE];
+  // Frame buffer (allocated in OPI PSRAM on ESP32-S3 to preserve 48KB internal SRAM)
+  uint8_t* frameBuffer0 = nullptr;
   uint8_t* frameBuffer;
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  uint8_t frameBuffer1[BUFFER_SIZE];
+  uint8_t* frameBuffer1 = nullptr;
   uint8_t* frameBufferActive;
 #endif
 

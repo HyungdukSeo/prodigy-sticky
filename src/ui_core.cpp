@@ -10,6 +10,7 @@
 #include "wifi_mgr.h"
 #include "ble_kbd.h"
 #include "ota_update.h"
+#include "usb_msc_mode.h"
 #include "screensaver.h"
 #include "voice_note.h"
 
@@ -445,6 +446,7 @@ static const char* SETTINGS_LABELS[] = {
   "Transit API Key",
   "Tailscale Auto-Connect",
   "SD Upload Server",
+  "USB Drive (SD)",
   "Firmware Update (SD)",
   "Screensaver Timeout",
   "Screensaver Style",
@@ -514,17 +516,18 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
       case 8: strcpy(val, gConfig.busApiKey[0] ? "Configured" : "Default"); break;
       case 9: strcpy(val, gConfig.tailscaleAutoConnect ? "ON" : "OFF"); break;
       case 10: strncpy(val, otaServerUrlShort().c_str(), sizeof(val) - 1); break;
-      case 11: strcpy(val, "Open >"); break;
-      case 12: strcpy(val, screensaverTimeoutLabel(gConfig.screensaverMin)); break;
-      case 13: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
-      case 14: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
-      case 15: strcpy(val, "Preview >"); break;
-      case 16: strcpy(val, voiceSttProviderLabel(gConfig.sttProvider)); break;
-      case 17: strcpy(val, gConfig.sttApiKey[0] ? "Configured" : "Not Set"); break;
-      case 18: strncpy(val, gConfig.sttUrl[0] ? gConfig.sttUrl : "(Custom only)", sizeof(val) - 1); break;
-      case 19: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
-      case 20: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
-      case 21: strcpy(val, "Tap to clear"); break;
+      case 11: strcpy(val, storageIsSdReady() ? "Mount PC >" : "No SD"); break;
+      case 12: strcpy(val, "Open >"); break;
+      case 13: strcpy(val, screensaverTimeoutLabel(gConfig.screensaverMin)); break;
+      case 14: strcpy(val, screensaverStyleLabel(gConfig.screensaverStyle)); break;
+      case 15: strcpy(val, gConfig.batteryAutoSleep ? "ON (Hybrid)" : "OFF (Clock)"); break;
+      case 16: strcpy(val, "Preview >"); break;
+      case 17: strcpy(val, voiceSttProviderLabel(gConfig.sttProvider)); break;
+      case 18: strcpy(val, gConfig.sttApiKey[0] ? "Configured" : "Not Set"); break;
+      case 19: strncpy(val, gConfig.sttUrl[0] ? gConfig.sttUrl : "(Custom only)", sizeof(val) - 1); break;
+      case 20: strcpy(val, koreanFontLoaded() ? "Loaded (PSRAM)" : "Not on SD"); break;
+      case 21: strcpy(val, sdFormatConfirm ? "TAP AGAIN!" : (storageIsSdReady() ? "SD Mounted" : "No/Raw SD")); break;
+      case 22: strcpy(val, "Tap to clear"); break;
     }
     uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2), val,
                 sel ? !tc : tc, EpdFontFamily::REGULAR, rightMaxW);
@@ -534,7 +537,7 @@ void drawSettingsScreen(GfxRenderer& r, HalGPIO& gpio) {
 }
 
 static void toggleSetting(int idx) {
-  if (idx != 20) sdFormatConfirm = false;
+  if (idx != 21) sdFormatConfirm = false;
   switch (idx) {
     case 0:
       sdFormatConfirm = false;
@@ -594,32 +597,40 @@ static void toggleSetting(int idx) {
       break;
     case 11:
       sdFormatConfirm = false;
+      {
+        extern GfxRenderer gRenderer;
+        extern HalGPIO gGpio;
+        usbMscRunBlocking(gRenderer, gGpio);
+      }
+      return;
+    case 12:
+      sdFormatConfirm = false;
       gScreen = AppScreen::OTA_UPDATE;
       break;
-    case 12:
+    case 13:
       sdFormatConfirm = false;
       gConfig.screensaverMin = screensaverNextTimeout(gConfig.screensaverMin);
       storageSaveConfig(gConfig);
       break;
-    case 13:
+    case 14:
       sdFormatConfirm = false;
       gConfig.screensaverStyle = (uint8_t)((gConfig.screensaverStyle + 1) % 3);
       storageSaveConfig(gConfig);
       break;
-    case 14:
+    case 15:
       sdFormatConfirm = false;
       gConfig.batteryAutoSleep = !gConfig.batteryAutoSleep;
       storageSaveConfig(gConfig);
       break;
-    case 15:
+    case 16:
       sdFormatConfirm = false;
       screensaverEnter();
       return;
-    case 16:
+    case 17:
       sdFormatConfirm = false;
       voiceSttCycleProvider();
       break;
-    case 17:
+    case 18:
       sdFormatConfirm = false;
       gTextInput.open("STT API Key (Groq/OpenAI/Gemini)", gConfig.sttApiKey, false, [](const std::string& v) {
         strncpy(gConfig.sttApiKey, v.c_str(), sizeof(gConfig.sttApiKey) - 1);
@@ -627,7 +638,7 @@ static void toggleSetting(int idx) {
         storageSaveConfig(gConfig);
       });
       break;
-    case 18:
+    case 19:
       sdFormatConfirm = false;
       gTextInput.open("Custom Whisper URL (http://...)", gConfig.sttUrl, false, [](const std::string& v) {
         strncpy(gConfig.sttUrl, v.c_str(), sizeof(gConfig.sttUrl) - 1);
@@ -635,11 +646,11 @@ static void toggleSetting(int idx) {
         storageSaveConfig(gConfig);
       });
       break;
-    case 19:
+    case 20:
       sdFormatConfirm = false;
       koreanFontBegin();
       break;
-    case 20:
+    case 21:
       if (!sdFormatConfirm) {
         sdFormatConfirm = true;
       } else {
@@ -647,7 +658,7 @@ static void toggleSetting(int idx) {
         storageFormatSdFat32();
       }
       break;
-    case 21:
+    case 22:
       sdFormatConfirm = false;
       gForceFullRefresh = true;
       break;

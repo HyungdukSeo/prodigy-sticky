@@ -1,5 +1,6 @@
 #include "mp3_app.h"
 #include "usb_dac.h"
+#include "ota_update.h"
 #include "ui_core.h"
 #include "korean_font.h"
 #include "storage_mgr.h"
@@ -1219,10 +1220,16 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
   uiDrawStatusBar(r, gpio, hdr);
 
   const int infoY = STATUS_BAR_H + 6;
-  drawUtf8Mono(r, 12, infoY,
-               koreanFontLoaded() ? "폴더 내 음원 선택 시 폴더 전체 자동 재생목록 등록"
-                                  : "Pick a track to queue all MP3s in folder",
-               sw - 24, tc);
+  if (otaServerIsRunning()) {
+    char upMsg[80];
+    snprintf(upMsg, sizeof(upMsg), "Upload ON: http://%s", otaServerUrlShort().c_str());
+    uiText(r, FONT_SMALL, 12, infoY, upMsg, sw - 24, tc, EpdFontFamily::BOLD);
+  } else {
+    drawUtf8Mono(r, 12, infoY,
+                 koreanFontLoaded() ? "폴더 내 음원 선택 시 폴더 전체 자동 재생목록 등록"
+                                    : "Pick a track to queue all MP3s in folder",
+                 sw - 24, tc);
+  }
   uiLine(r, 6, infoY + 22, sw - 6, infoY + 22, tc);
 
   const int listTop = infoY + 28;
@@ -1234,13 +1241,18 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
   int totalRows = (hasParent ? 1 : 0) + (int)browserItems.size();
 
   if (totalRows == 0) {
-    drawCenteredUtf8(r, 12, listTop + 30, sw - 24,
+    drawCenteredUtf8(r, 12, listTop + 26, sw - 24,
                      koreanFontLoaded() ? "/MUSIC 폴더에 MP3 파일이 없습니다" : "No MP3 files in /MUSIC",
                      tc, 1);
-    drawCenteredUtf8(r, 12, listTop + 60, sw - 24,
-                     koreanFontLoaded() ? "SD 카드 /MUSIC/폴더명/*.mp3 로 넣어주세요"
-                                        : "Copy .mp3 folders to /MUSIC on microSD",
+    drawCenteredUtf8(r, 12, listTop + 56, sw - 24,
+                     koreanFontLoaded() ? "하단 Upload 버튼으로 PC/폰에서 Wi-Fi 업로드 가능"
+                                        : "Tap Upload below to upload MP3s via Wi-Fi",
                      tc, 1);
+    if (otaServerIsRunning()) {
+      char urlHint[96];
+      snprintf(urlHint, sizeof(urlHint), "http://%s", otaServerUrlShort().c_str());
+      drawCenteredUtf8(r, 12, listTop + 90, sw - 24, urlHint, tc, 1);
+    }
   } else {
     if (browserSel >= totalRows) browserSel = totalRows - 1;
     if (browserSel < 0) browserSel = 0;
@@ -1270,7 +1282,8 @@ static void drawBrowserView(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Rescan", "Player", "Up", "Home");
+  const char* b2 = hasParent ? "Up" : (otaServerIsRunning() ? "Srv OFF" : "Upload");
+  uiDrawBottomBar(r, "Rescan", "Player", b2, "Home");
 }
 
 static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
@@ -1542,7 +1555,7 @@ void handleMp3Tap(GfxRenderer& r, int x, int y) {
           if (par.rfind("/MUSIC", 0) != 0) par = "/MUSIC";
           scanBrowserDir(par);
         } else {
-          curView = Mp3View::PLAYER;
+          otaServerToggle();
         }
         gScreenDirty = true;
       } else if (bar == 3) {

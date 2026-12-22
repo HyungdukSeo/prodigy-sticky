@@ -1,5 +1,6 @@
 #include "EInkDisplay.h"
 #include "board_pins.h"
+#include <esp_heap_caps.h>
 
 #include <cstring>
 #include <fstream>
@@ -130,18 +131,26 @@ EInkDisplay::EInkDisplay(int8_t sclk, int8_t mosi, int8_t cs, int8_t dc, int8_t 
 void EInkDisplay::begin() {
   if (Serial) Serial.printf("[%lu] EInkDisplay: begin() called\n", millis());
 
+  if (!frameBuffer0) {
+    frameBuffer0 = (uint8_t*)heap_caps_malloc(BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!frameBuffer0) frameBuffer0 = (uint8_t*)malloc(BUFFER_SIZE);
+  }
   frameBuffer = frameBuffer0;
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  if (!frameBuffer1) {
+    frameBuffer1 = (uint8_t*)heap_caps_malloc(BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!frameBuffer1) frameBuffer1 = (uint8_t*)malloc(BUFFER_SIZE);
+  }
   frameBufferActive = frameBuffer1;
 #endif
 
   // Initialize to white
-  memset(frameBuffer0, 0xFF, BUFFER_SIZE);
+  if (frameBuffer0) memset(frameBuffer0, 0xFF, BUFFER_SIZE);
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  if (Serial) Serial.printf("[%lu]   Static frame buffer (%lu bytes = 48KB)\n", millis(), BUFFER_SIZE);
+  if (Serial) Serial.printf("[%lu]   PSRAM frame buffer (%lu bytes = 48KB)\n", millis(), BUFFER_SIZE);
 #else
-  memset(frameBuffer1, 0xFF, BUFFER_SIZE);
-  if (Serial) Serial.printf("[%lu]   Static frame buffers (2 x %lu bytes = 96KB)\n", millis(), BUFFER_SIZE);
+  if (frameBuffer1) memset(frameBuffer1, 0xFF, BUFFER_SIZE);
+  if (Serial) Serial.printf("[%lu]   PSRAM frame buffers (2 x %lu bytes = 96KB)\n", millis(), BUFFER_SIZE);
 #endif
 
   if (Serial) Serial.printf("[%lu]   Initializing e-ink display driver...\n", millis());
