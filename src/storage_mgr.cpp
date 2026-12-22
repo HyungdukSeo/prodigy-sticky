@@ -17,6 +17,7 @@ static void ensureDirs() {
     if (!SdMan.exists("/prodigy/photos")) SdMan.mkdir("/prodigy/photos");
     if (!SdMan.exists("/prodigy/updates")) SdMan.mkdir("/prodigy/updates");
     if (!SdMan.exists("/prodigy/transit")) SdMan.mkdir("/prodigy/transit");
+    if (!SdMan.exists("/MUSIC")) SdMan.mkdir("/MUSIC");
     if (!SdMan.exists("/apps")) SdMan.mkdir("/apps");
   }
   if (lfsReady) {

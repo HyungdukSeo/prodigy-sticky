@@ -26,6 +26,8 @@
 #include "bus_app.h"
 #include "sd_launcher.h"
 #include "sudoku_app.h"
+#include "mp3_app.h"
+#include "usb_dac.h"
 #include "ota_update.h"
 #include "screensaver.h"
 #include "voice_note.h"
@@ -134,6 +136,7 @@ static void dispatchKey(const KeyEvent& ev) {
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalKey(ev); break;
     case AppScreen::BUS_STOPS:        handleBusStopsKey(ev); break;
     case AppScreen::SUDOKU:           handleSudokuKey(ev); break;
+    case AppScreen::MP3_PLAYER:       handleMp3Key(ev); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateKey(ev); break;
     case AppScreen::SCREENSAVER:      break;
     case AppScreen::VOICE_NOTE:       handleVoiceNoteKey(ev); break;
@@ -211,6 +214,7 @@ static void dispatchTap(int x, int y) {
     case AppScreen::BUS_ARRIVAL:      handleBusArrivalTap(gRenderer, x, y); break;
     case AppScreen::BUS_STOPS:        handleBusStopsTap(gRenderer, x, y); break;
     case AppScreen::SUDOKU:           handleSudokuTap(gRenderer, x, y); break;
+    case AppScreen::MP3_PLAYER:       handleMp3Tap(gRenderer, x, y); break;
     case AppScreen::OTA_UPDATE:       handleOtaUpdateTap(gRenderer, x, y); break;
     case AppScreen::SCREENSAVER:      screensaverWake(); break;
     case AppScreen::VOICE_NOTE:       handleVoiceNoteTap(gRenderer, x, y); break;
@@ -296,6 +300,9 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
         return;
       case AppScreen::SUDOKU:
         return;  // Avoid accidental puzzle exit from finger drag on the 9x9 grid
+      case AppScreen::MP3_PLAYER:
+        if (isRight) { gScreen = AppScreen::SD_APPS; gScreenDirty = true; }
+        return;
       case AppScreen::OTA_UPDATE:
       case AppScreen::WIFI:
       case AppScreen::TAILSCALE:
@@ -315,6 +322,7 @@ static void dispatchGesture(HalGPIO::TouchGesture g, int x0, int y0, int x1, int
   bool swipeUp = (g == HalGPIO::TouchGesture::SWIPE_UP);
   switch (gScreen) {
     case AppScreen::SUDOKU:     break;
+    case AppScreen::MP3_PLAYER: handleMp3Swipe(swipeUp); break;
     case AppScreen::PEPE_CHAT:  handlePepeChatSwipe(swipeUp); break;
     case AppScreen::PEPE_ROOMS: handlePepeRoomsSwipe(swipeUp); break;
     case AppScreen::NOTES_LIST: handleNotesListSwipe(swipeUp); break;
@@ -356,6 +364,7 @@ static void renderCurrentScreen() {
     if (gScreen == AppScreen::NOTES_LIST) notesRefreshList();
     if (gScreen == AppScreen::BUS_ARRIVAL) busOnEnter();
     if (gScreen == AppScreen::SUDOKU) sudokuOnEnter();
+    if (gScreen == AppScreen::MP3_PLAYER) mp3OnEnter();
     if (gScreen == AppScreen::OTA_UPDATE) otaUpdateRefreshList();
     if (gScreen == AppScreen::PEPE_CHAT || gScreen == AppScreen::PEPE_ROOMS) pepeChatEnsureConnected();
     lastDrawnScreen = gScreen;
@@ -378,6 +387,7 @@ static void renderCurrentScreen() {
     case AppScreen::BUS_ARRIVAL:      drawBusArrivalScreen(gRenderer, gGpio); break;
     case AppScreen::BUS_STOPS:        drawBusStopsScreen(gRenderer, gGpio); break;
     case AppScreen::SUDOKU:           drawSudokuScreen(gRenderer, gGpio); break;
+    case AppScreen::MP3_PLAYER:       drawMp3Screen(gRenderer, gGpio); break;
     case AppScreen::OTA_UPDATE:       drawOtaUpdateScreen(gRenderer, gGpio); break;
     case AppScreen::SCREENSAVER:      drawScreensaverScreen(gRenderer, gGpio, false); break;
     case AppScreen::VOICE_NOTE:       drawVoiceNoteScreen(gRenderer, gGpio); break;
@@ -429,6 +439,7 @@ static void enterDeepSleepClean() {
 
   terminalDisconnect();
   pepeChatDisconnect();
+  usbDacStop();
   otaServerStop();
   tailscaleStop();
   WiFi.disconnect(true);
@@ -624,6 +635,7 @@ static void pollSerialCommands() {
     if (c == '\r') continue;
     if (c == '\n') {
       serialCmdBuf.trim();
+      if (serialCmdBuf.length() > 0) screensaverNoteActivity();
       if (serialCmdBuf == "SD_STATUS") {
         Serial.printf("[CMD] SD_READY=%d LITTLEFS_READY=%d SD_DET_PIN=%d\n",
                       storageIsSdReady() ? 1 : 0,
@@ -824,6 +836,7 @@ static void pollSerialCommands() {
         else if (dst == "BUS") { gScreen = AppScreen::BUS_STOPS; }
         else if (dst == "BUS_ARR") { gScreen = AppScreen::BUS_ARRIVAL; busOnEnter(); }
         else if (dst == "SUDOKU") { gScreen = AppScreen::SUDOKU; sudokuOnEnter(); }
+        else if (dst == "MP3") { gScreen = AppScreen::MP3_PLAYER; mp3OnEnter(); }
         else if (dst == "OTA") { otaUpdateRefreshList(); gScreen = AppScreen::OTA_UPDATE; }
         else if (dst == "VOICE") gScreen = AppScreen::VOICE_NOTE;
         else if (dst == "SCREENSAVER") screensaverEnter();
@@ -835,6 +848,12 @@ static void pollSerialCommands() {
           Serial.printf("[CMD] OSK_SUBMIT len=%u\n", (unsigned)s.size());
         });
         Serial.println("[CMD] OSK_OPEN triggered");
+      } else if (serialCmdBuf.startsWith("TAP ")) {
+        int tx = 0, ty = 0;
+        if (sscanf(serialCmdBuf.c_str() + 4, "%d %d", &tx, &ty) == 2) {
+          dispatchTap(tx, ty);
+          Serial.printf("[CMD] TAP %d %d\n", tx, ty);
+        }
       } else if (serialCmdBuf.startsWith("OSK_TAP ")) {
         int tx = 0, ty = 0;
         if (sscanf(serialCmdBuf.c_str() + 8, "%d %d", &tx, &ty) == 2) {
@@ -1029,6 +1048,7 @@ void setup() {
   notesBegin();
   busBegin();
   sudokuBegin();
+  mp3Begin();
   otaUpdateBegin();
   screensaverBegin();
   voiceNoteBegin();
@@ -1045,7 +1065,7 @@ void setup() {
     wakeIgnoreBtnsUntilAllUp = true;
     wakeVoiceGuardUntilMs = millis() + 2500;
     AppScreen restored = (AppScreen)rtcWakeScreen;
-    if (restored != AppScreen::SCREENSAVER && restored <= AppScreen::SUDOKU) {
+    if (restored != AppScreen::SCREENSAVER && restored <= AppScreen::MP3_PLAYER) {
       gScreen = restored;
       Serial.printf("[SYS] Woke from Deep Sleep (cause=%d) -> restoring screen %u\n",
                     (int)wakeCause, (unsigned)rtcWakeScreen);
@@ -1083,9 +1103,11 @@ void loop() {
   terminalLoop();
   pepeChatLoop();
   busLoop(gRenderer.isRefreshing());
+  mp3Loop(gRenderer.isRefreshing());
   otaUpdateLoop();
 
-  bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning() || voiceNoteIsBusy();
+  bool blockAutoSleep = (gScreen == AppScreen::TERMINAL_SESSION) || otaServerIsRunning() ||
+                        voiceNoteIsBusy() || mp3IsPlaying();
   if (screensaverLoop(gGpio, blockAutoSleep)) {
     enterDeepSleepClean();
   }
@@ -1110,7 +1132,7 @@ void loop() {
     renderCurrentScreen();
   }
 
-  delay((otaServerIsReceiving() || gTextInput.isOpen() || gRenderer.isRefreshing()) ? 2 : 10);
+  delay((otaServerIsReceiving() || gTextInput.isOpen() || gRenderer.isRefreshing() || mp3IsPlaying()) ? 2 : 10);
 }
 
 static void prodigyMainTask(void*) {

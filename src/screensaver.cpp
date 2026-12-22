@@ -5,6 +5,7 @@
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
 #include "notes_app.h"
+#include "mp3_app.h"
 #include "korean_font.h"
 
 #include <Arduino.h>
@@ -190,14 +191,22 @@ AppScreen screensaverGetReturnScreen() {
 bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
   unsigned long now = millis();
 
-  // While on live Desk Screensaver: update clock every minute & cycle SD photos every 10 min
+  // While on live Desk Screensaver: update clock every minute, cycle SD photos,
+  // and partially refresh ONLY the Now Playing area whenever the MP3 track changes.
   if (gScreen == AppScreen::SCREENSAVER) {
     // If USB was unplugged while on Desk Screensaver & batteryAutoSleep is enabled -> sleep after timeout
-    if (!screensaverIsUsbPowered(gpio) && gConfig.batteryAutoSleep && !blockSleep && gConfig.screensaverMin > 0) {
+    // (Never sleep while MP3 audio is actively playing!)
+    if (!screensaverIsUsbPowered(gpio) && gConfig.batteryAutoSleep && !blockSleep && !mp3IsPlaying() &&
+        gConfig.screensaverMin > 0) {
       unsigned long idleMs = now - lastActivityMs;
       if (idleMs >= (unsigned long)gConfig.screensaverMin * 60000UL) {
         return true;  // Trigger clean Deep Sleep with cover
       }
+    }
+
+    // Track changed while locked -> differential FAST_REFRESH updates ONLY the changed track area!
+    if (mp3ConsumeTrackChanged()) {
+      gScreenDirty = true;
     }
 
     time_t tnow = time(nullptr);
@@ -223,6 +232,12 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
       }
       gScreenDirty = true;
     }
+    return false;
+  }
+
+  // Never auto-lock or auto-sleep while MP3 playback is active!
+  if (mp3IsPlaying()) {
+    lastActivityMs = now;
     return false;
   }
 
@@ -435,9 +450,10 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
   int digitH = landscape ? 164 : 144;
   int stroke = landscape ? 18 : 15;
   bool minimal = (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::MINIMAL);
+  bool showMusic = (!sleepCover && snap.musicActive);
   int clockY = landscape
-                   ? (minimal ? (sh / 2 - digitH / 2 - 22) : 64)
-                   : (minimal ? (sh / 2 - digitH / 2 - 40) : 136);
+                   ? ((minimal && !showMusic) ? (sh / 2 - digitH / 2 - 22) : 64)
+                   : ((minimal && !showMusic) ? (sh / 2 - digitH / 2 - 40) : 136);
   drawBigTime(r, sw / 2, clockY, digitW, digitH, stroke, snap.timeStr, tc);
 
   // Date centered below clock
@@ -455,8 +471,30 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
     envY += 32;
   }
 
+  // Live MP3 Now Playing Card (on lock screen; only this region updates when track changes!)
+  if (showMusic) {
+    int cardX = 24;
+    int cardW = sw - 48;
+    int npH = landscape ? 88 : 82;
+    int npY = landscape ? (sh - npH - 48)
+                        : (minimal ? (sh - npH - 54) : (sh - 154 - 52 - npH - 14));
+    if (npY < envY + 8) npY = envY + 8;
+    r.drawRect(cardX, npY, cardW, npH, tc);
+    r.drawRect(cardX + 1, npY + 1, cardW - 2, npH - 2, tc);
+    uiFillRect(r, cardX + 2, npY + 2, cardW - 4, 24, tc);
+    uiText(r, FONT_SMALL, cardX + 10, npY + 6,
+           snap.musicPlaying ? "NOW PLAYING  (MP3)" : "PAUSED  (MP3)",
+           cardW - 20, !tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_UI, cardX + 12, npY + 32,
+           snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
+           cardW - 24, tc, EpdFontFamily::BOLD);
+    uiText(r, FONT_SMALL, cardX + 12, npY + 58,
+           snap.musicSub, cardW - 24, tc);
+  }
+
   // Info Dashboard Card (Clock + Info style — local live sensors & battery)
-  if (!minimal) {
+  // In Landscape with active music, the Now Playing card occupies the bottom slot cleanly.
+  if (!minimal && !(landscape && showMusic)) {
     int cardX = 24;
     int cardW = sw - 48;
     int cardH = landscape ? 94 : 154;
@@ -509,11 +547,13 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
 
   // Bottom wake prompt
   const char* footer = sleepCover
-                           ? (bat < 10 ? "Low Battery Sleep  -  Press any button to wake"
-                                       : "1m Partial-Refresh Sleep  -  Press any button to wake")
+                           ? (bat < 10 ? "Low Battery Sleep - Press any button to wake"
+                                       : "1m Clock Sleep - Press any button to wake")
                            : "Tap screen or press any button to wake";
   int fw = r.getTextWidth(FONT_SMALL, footer);
-  r.drawText(FONT_SMALL, (sw - fw) / 2, sh - 30, footer, tc);
+  int fx = (sw - fw) / 2;
+  if (fx < 8) fx = 8;
+  uiText(r, FONT_SMALL, fx, sh - 30, footer, sw - 16, tc);
 }
 
 void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
@@ -534,6 +574,12 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
   snap.usbOn = screensaverIsUsbPowered(gpio);
   snap.ssMin = gConfig.screensaverMin;
   snap.batAutoSleep = gConfig.batteryAutoSleep;
+  snap.musicActive = (!sleepCover && mp3HasActiveTrack());
+  if (snap.musicActive) {
+    mp3GetNowPlaying(snap.musicTitle, sizeof(snap.musicTitle),
+                     snap.musicSub, sizeof(snap.musicSub),
+                     snap.musicPlaying);
+  }
 
   // Style 1: microSD Photo Frame (/prodigy/photos/*.bmp)
   if (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::SD_PHOTOS) {
@@ -541,6 +587,18 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
     if (!photoPaths.empty()) {
       r.clearScreen();  // Photo always draws on crisp white paper
       if (drawBmpPhoto(r, photoPaths[photoIndex % (int)photoPaths.size()])) {
+        if (snap.musicActive) {
+          char mpill[96];
+          snprintf(mpill, sizeof(mpill), "%s %s",
+                   snap.musicPlaying ? "[>]" : "[||]", snap.musicTitle);
+          int mw = sw - 36;
+          int mx = 18;
+          int my = sh - 74;
+          uiFillRect(r, mx, my, mw, 30, false);
+          r.drawRect(mx, my, mw, 30, true);
+          r.drawRect(mx + 1, my + 1, mw - 2, 28, true);
+          uiText(r, FONT_SMALL, mx + 10, my + 7, mpill, mw - 20, true, EpdFontFamily::BOLD);
+        }
         char pill[64];
         if (sleepCover) {
           snprintf(pill, sizeof(pill), "%s | Sleeping", snap.dateStr);
