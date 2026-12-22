@@ -183,7 +183,11 @@ int HalGPIO::getBatteryPercentage() const {
 
   unsigned long now = millis();
   if (cachedPct < 0 || (now - lastReadMs) >= 15000) {
-    const int soc = gauge.readSoc();
+    int soc = gauge.readSoc();
+    if (soc < 0) {
+      delay(15);
+      soc = gauge.readSoc();
+    }
     if (soc >= 0) cachedPct = soc;
     lastReadMs = now;
   }

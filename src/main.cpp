@@ -75,8 +75,11 @@ static uint64_t secondsUntilNextMinute() {
   if (now < 1700000000) return 60;
   struct tm t;
   localtime_r(&now, &t);
-  int rem = 60 - t.tm_sec;
-  return (rem < 5) ? 60 : (uint64_t)rem;
+  // Aim for :02 past the next minute so ESP32 150kHz RC oscillator drift (±2s)
+  // never wakes early at :58 and redraws the same minute!
+  int rem = (60 - t.tm_sec) + 2;
+  if (rem < 5) rem += 60;
+  return (uint64_t)rem;
 }
 
 void applyOrientation(Orientation o) {
@@ -442,12 +445,17 @@ static void enterDeepSleepClean() {
   gRenderer.displayBuffer(HalDisplay::FULL_REFRESH);
   gDisplay.deepSleep();
 
-  // Arm 1-minute RTC timer wake for Clock styles (disabled on Photo Frame or battery < 10%)
+  // Arm 1-minute RTC timer wake whenever a Clock is actually displayed on screen
+  // (rtcPrevSnap.valid is true for Clock+Info, Minimal Clock, AND SD Photos with 0 photos!).
+  // Only skip periodic wakes when an actual BMP photo is shown or battery is confirmed 1..9%.
+  const int batPct = gGpio.getBatteryPercentage();
   uint64_t timerSec = 0;
-  if (gConfig.screensaverStyle != (uint8_t)ScreensaverStyle::SD_PHOTOS &&
-      gGpio.getBatteryPercentage() >= 10) {
+  if (rtcPrevSnap.valid && !(batPct > 0 && batPct < 10)) {
     timerSec = secondsUntilNextMinute();
   }
+  Serial.printf("[SYS] Entering Deep Sleep (snapValid=%d bat=%d%% timer=%llus)\n",
+                rtcPrevSnap.valid ? 1 : 0, batPct, (unsigned long long)timerSec);
+  Serial.flush();
   gGpio.startDeepSleep(timerSec);
 }
 
@@ -927,7 +935,22 @@ static void handleLowPowerClockWake() {
   // NO Wi-Fi/BLE/SD/Touch!). Uses SSD1677 hardware differential partial refresh (0xFF)
   // by seeding RED RAM with the exact previous frame from RTC memory -> ZERO screen flash!
   gGpio.beginLowPowerClockWake();
+  delay(15);  // Allow Wire1 (PCF8563 + BQ27220 + SHT40) pull-ups to settle after wake
   rtcBegin();
+
+  // If ESP32 RC timer woke slightly early (at :57..:59), wait briefly for the minute rollover
+  // so we never waste a wake cycle redrawing the old minute!
+  {
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+      struct tm t;
+      localtime_r(&now, &t);
+      if (t.tm_sec >= 56) {
+        delay((unsigned long)(60 - t.tm_sec) * 1000UL + 400UL);
+        rtcBegin();
+      }
+    }
+  }
 
   gConfig.orientation = (Orientation)(rtcWakeOrient <= 3 ? rtcWakeOrient : 0);
   gConfig.screensaverStyle = (rtcWakeStyle <= 2 ? rtcWakeStyle : 0);
@@ -966,8 +989,8 @@ static void handleLowPowerClockWake() {
   }
   gDisplay.deepSleep();
 
-  // If battery drops below 10%, stop periodic clock ticks to preserve battery
-  uint64_t nextSec = (bat >= 10) ? secondsUntilNextMinute() : 0;
+  // Keep periodic 1-minute clock ticks armed unless battery is confirmed critically low (1..9%)
+  uint64_t nextSec = !(bat > 0 && bat < 10) ? secondsUntilNextMinute() : 0;
   gGpio.startDeepSleep(nextSec);
 }
 
