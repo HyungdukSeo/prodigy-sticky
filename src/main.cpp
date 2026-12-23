@@ -489,9 +489,29 @@ static void pollPhysicalButtons() {
   bool pwrDown = gGpio.isPressed(HalGPIO::BTN_POWER);
 
   // Single press of ANY physical button immediately wakes from Screensaver
-  // without requiring a long-press, and consumes the press until released so
-  // waking up can never trigger Voice Recording or stray navigation keys.
+  // EXCEPT while MP3 is playing: UP/DOWN adjust volume silently without unlocking!
   if (screensaverIsActive()) {
+    if (mp3IsPlaying()) {
+      if (gGpio.wasPressed(HalGPIO::BTN_UP)) {
+        mp3AdjustVolume(+10);
+        return;
+      }
+      if (gGpio.wasPressed(HalGPIO::BTN_DOWN)) {
+        mp3AdjustVolume(-10);
+        return;
+      }
+      if (upDown || dnDown) return;
+      if (pwrDown || gGpio.wasPressed(HalGPIO::BTN_POWER)) {
+        screensaverWake();
+        wakeIgnoreBtnsUntilAllUp = true;
+        wakeVoiceGuardUntilMs = millis() + 2000;
+        pwrDownMs = 0;
+        pwrVoiceStarted = false;
+        chordActive = false;
+        chordSleepFired = false;
+      }
+      return;
+    }
     if (pwrDown || upDown || dnDown || gGpio.wasAnyPressed()) {
       screensaverWake();
       wakeIgnoreBtnsUntilAllUp = true;
@@ -548,14 +568,24 @@ static void pollPhysicalButtons() {
   }
 
   if (gGpio.wasPressed(HalGPIO::BTN_UP)) {
-    KeyEvent ev;
-    ev.hidCode = HID_KEY_UP;
-    dispatchKey(ev);
+    if (mp3IsPlaying()) {
+      screensaverNoteActivity();
+      mp3AdjustVolume(+10);
+    } else {
+      KeyEvent ev;
+      ev.hidCode = HID_KEY_UP;
+      dispatchKey(ev);
+    }
   }
   if (gGpio.wasPressed(HalGPIO::BTN_DOWN)) {
-    KeyEvent ev;
-    ev.hidCode = HID_KEY_DOWN;
-    dispatchKey(ev);
+    if (mp3IsPlaying()) {
+      screensaverNoteActivity();
+      mp3AdjustVolume(-10);
+    } else {
+      KeyEvent ev;
+      ev.hidCode = HID_KEY_DOWN;
+      dispatchKey(ev);
+    }
   }
 
   // Physical AI / OK / Power button (GPIO4):

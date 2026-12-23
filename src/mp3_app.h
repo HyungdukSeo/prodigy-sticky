@@ -13,6 +13,7 @@ void mp3Loop(bool spiBusy);
 bool mp3IsPlaying();
 bool mp3HasActiveTrack();
 bool mp3ConsumeTrackChanged();
+void mp3AdjustVolume(int deltaPct);
 void mp3GetNowPlaying(char* titleBuf, size_t titleLen,
                       char* subBuf, size_t subLen,
                       bool& isPlayingOut,

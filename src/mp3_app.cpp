@@ -875,7 +875,7 @@ async function poll(){
     }
   }catch(e){ document.getElementById('st').textContent='Reconnecting...'; }
 }
-setInterval(poll, 800); poll();
+setInterval(poll, 600); poll();
 </script></body></html>)HTML";
 
 static std::string jsonEscape(const std::string& s) {
@@ -1102,11 +1102,10 @@ static void ensureDecoderTask() {
 }
 
 void mp3OnEnter() {
-  if (outPref != Mp3OutputPref::WIFI) {
-    usbDacStart(outPref == Mp3OutputPref::USB);
-  }
-  ensureDecoderTask();
-  if (wifiMgrIsConnected() && outPref != Mp3OutputPref::USB) {
+  // Note: reTerminal Sticky USB-C is wired to a CH343 UART bridge and GPIO 19/20
+  // belong to the PDM microphone, so never start USB Host on GPIO 19/20!
+  outPref = Mp3OutputPref::WIFI;
+  if (wifiMgrIsConnected()) {
     mp3WifiServerStart();
   }
   if (!browserScanned) {
@@ -1119,6 +1118,19 @@ void mp3OnEnter() {
     curView = Mp3View::PLAYER;
   }
   gScreenDirty = true;
+}
+
+void mp3AdjustVolume(int deltaPct) {
+  int nv = volumePct + deltaPct;
+  if (nv < 0) nv = 0;
+  if (nv > 100) nv = 100;
+  if (nv != volumePct) {
+    volumePct = nv;
+    Serial.printf("[MP3] Volume -> %d%%\n", volumePct);
+    if (gScreen == AppScreen::MP3_PLAYER && curView == Mp3View::PLAYER) {
+      gScreenDirty = true;
+    }
+  }
 }
 
 bool mp3IsPlaying() {
@@ -1668,13 +1680,13 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
     uiText(r, FONT_SMALL, pbX + (pbW - mw) / 2, pbY + pbH + 5, midInfo, pbW - 110, tc);
   }
 
-  // ---- 2. Quick Control Chips Strip (SHF / REP / VOL- / VOL+ / OUT / LOCK) ----
+  // ---- 2. Quick Control Chips Strip (SHF / REP / V- / V+ / QR / LOCK) ----
   const char* chipLabels[6] = {
     shuffleMode ? "SHF*" : "SHF",
     (repeatMode == Mp3Repeat::ONE) ? "REP1" : ((repeatMode == Mp3Repeat::ALL) ? "REPA" : "REP"),
     "V-",
     "V+",
-    (outPref == Mp3OutputPref::USB) ? "USB" : ((outPref == Mp3OutputPref::WIFI) ? "WiFi" : "AUTO"),
+    "QR",
     "LOCK"
   };
   bool chipInv[6] = {
@@ -1682,7 +1694,7 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
     repeatMode != Mp3Repeat::OFF,
     false,
     false,
-    isUsingUsbDac(),
+    false,
     false
   };
   int chipW = G.lcdW / 6;
@@ -1913,9 +1925,13 @@ void handleMp3Tap(GfxRenderer& r, int x, int y) {
     int ci = (x - G.lcdX) / chipW;
     if (ci == 0) toggleShuffle();
     else if (ci == 1) cycleRepeat();
-    else if (ci == 2) { volumePct = std::max(0, volumePct - 10); gScreenDirty = true; }
-    else if (ci == 3) { volumePct = std::min(100, volumePct + 10); gScreenDirty = true; }
-    else if (ci == 4) cycleOutputPref();
+    else if (ci == 2) mp3AdjustVolume(-10);
+    else if (ci == 3) mp3AdjustVolume(+10);
+    else if (ci == 4) {
+      if (wifiMgrIsConnected() && !mp3Httpd) mp3WifiServerStart();
+      curView = Mp3View::WIFI_QR;
+      gScreenDirty = true;
+    }
     else if (ci == 5) screensaverEnter();
     return;
   }
