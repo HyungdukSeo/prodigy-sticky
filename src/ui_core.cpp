@@ -444,7 +444,7 @@ static const char* SETTINGS_LABELS[] = {
   "Transit (Bus/Subway)",
   "Transit API Key",
   "Tailscale Auto-Connect",
-  "SD Upload Server",
+  "Wi-Fi Music / Upload",
   "Firmware Update (SD)",
   "Screensaver Timeout",
   "Screensaver Style",

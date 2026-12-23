@@ -27,6 +27,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -51,13 +52,14 @@ static std::vector<UpdateBinEntry> updateFiles;
 static int updateSel = 0;
 static bool listScanned = false;
 static bool confirmFlash = false;
-static std::string otaStatus = "Turn Server ON, upload .bin from PC, then tap Update";
+static std::string otaStatus = "Turn Server ON to play /MUSIC or upload files from phone/PC";
 
 // --- Non-blocking HTTP server state (runs on main task -> zero SPI bus contention!) ---
 enum class HttpClientState : uint8_t {
   NONE = 0,
   READ_HEADERS,
-  STREAM_UPLOAD
+  STREAM_UPLOAD,
+  STREAM_DOWNLOAD
 };
 
 static int listenFd = -1;
@@ -75,7 +77,14 @@ static size_t uploadExpected = 0;
 static size_t uploadReceived = 0;
 static int uploadLastPctDrawn = -20;
 
-static constexpr size_t UPLOAD_BUF_CAP = 131072;  // 128KB PSRAM absorb buffer for smooth Wi-Fi/TS uploads
+static FsFile dlFile;
+static bool dlFileOpen = false;
+static size_t dlRemain = 0;
+static size_t dlBufOff = 0;
+static size_t dlBufLen = 0;
+
+static constexpr size_t UPLOAD_BUF_CAP = 131072;  // 128KB PSRAM absorb buffer for smooth Wi-Fi/TS transfers
+static constexpr size_t STREAM_RANGE_CAP = 524288; // 512KB per 206 chunk -> seamless audio + instant skip/UI
 static uint8_t* uploadBuf = nullptr;
 static size_t uploadBufCap = 0;
 static size_t uploadBufUsed = 0;
@@ -86,37 +95,82 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Prodigy Sticky SD Upload</title>
+<title>Prodigy Sticky — Wi-Fi Music &amp; SD Server</title>
 <style>
-  body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;max-width:720px;margin:20px auto;padding:0 16px}
-  h1{font-size:1.35rem;margin-bottom:6px}
-  .card{background:#1c1c1e;border:1px solid #333;border-radius:10px;padding:16px;margin:14px 0}
-  .meta{color:#aaa;font-size:0.88rem;line-height:1.5}
-  .drop{border:2px dashed #555;border-radius:10px;padding:22px;text-align:center;cursor:pointer;margin:12px 0;transition:all .15s}
+  body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;max-width:760px;margin:16px auto;padding:0 14px 40px}
+  h1{font-size:1.3rem;margin:4px 0 8px}
+  .card{background:#1c1c1e;border:1px solid #333;border-radius:12px;padding:15px;margin:12px 0}
+  .meta{color:#aaa;font-size:0.86rem;line-height:1.5}
+  .drop{border:2px dashed #555;border-radius:10px;padding:20px;text-align:center;cursor:pointer;margin:12px 0;transition:all .15s}
   .drop.over{border-color:#4da3ff;background:#1a2736}
-  button{background:#2d7ff9;color:#fff;border:0;border-radius:7px;padding:9px 15px;font-size:0.92rem;cursor:pointer}
+  button{background:#2d7ff9;color:#fff;border:0;border-radius:7px;padding:8px 13px;font-size:0.9rem;cursor:pointer}
   button:disabled{opacity:0.45;cursor:not-allowed}
-  button.sec{background:#333}
-  button.del{background:#a33;padding:5px 10px;font-size:0.8rem}
-  select,input[type=text],input[type=password]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px 10px;font-size:0.92rem}
+  button.sec{background:#2f2f32;color:#eee}
+  button.on{background:#2d7ff9;color:#fff}
+  button.playbtn{background:#248a3d;padding:5px 10px;font-size:0.82rem;margin-right:4px}
+  button.del{background:#a33;padding:5px 9px;font-size:0.8rem}
+  select,input[type=text],input[type=password]{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px 10px;font-size:0.9rem}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
-  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-  .chip{background:#2c2c2e;color:#ddd;border:1px solid #444;border-radius:14px;padding:3px 10px;font-size:0.8rem;cursor:pointer}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .chip{background:#2c2c2e;color:#ddd;border:1px solid #444;border-radius:14px;padding:4px 11px;font-size:0.8rem;cursor:pointer}
   .chip:hover{border-color:#4da3ff;color:#fff}
+  .chip.active{background:#2d7ff9;border-color:#2d7ff9;color:#fff}
   .bar{height:10px;background:#333;border-radius:5px;overflow:hidden;margin-top:10px}
   .bar>div{height:100%;width:0%;background:#34c759;transition:width .15s}
-  table{width:100%;border-collapse:collapse;font-size:0.88rem}
-  td,th{text-align:left;padding:7px 6px;border-bottom:1px solid #2c2c2e}
-  .ok{color:#34c759}.bad{color:#ff5f56}.tag{background:#2c2c2e;padding:2px 6px;border-radius:4px;font-size:0.78rem}
+  table{width:100%;border-collapse:collapse;font-size:0.87rem}
+  td,th{text-align:left;padding:7px 6px;border-bottom:1px solid #2c2c2e;vertical-align:middle}
+  tr.playing{background:#1b2838}
+  .ok{color:#34c759}.bad{color:#ff5f56}
+  .tag{background:#2c2c2e;padding:2px 6px;border-radius:4px;font-size:0.76rem;display:inline-block}
+  .tag.lrc{background:#21402a;color:#6be38c;margin-left:5px}
+  .np-title{font-size:1.08rem;font-weight:700;margin-top:6px;word-break:break-word}
+  .np-sub{color:#9aa;font-size:0.84rem;margin-top:2px}
+  .lyrics{background:#141416;border:1px solid #2c2c2e;border-radius:9px;padding:12px 14px;margin:10px 0;min-height:54px;text-align:center}
+  .lyric-cur{font-size:1rem;font-weight:600;color:#fff;line-height:1.45;min-height:1.45em}
+  .lyric-nxt{font-size:0.84rem;color:#888;margin-top:4px;min-height:1.2em}
+  audio{width:100%;margin-top:8px;height:40px}
+  .ctrl-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+  .ctrl-row button{flex:1;min-width:74px;padding:9px 8px}
 </style>
 </head>
 <body>
-<h1>Prodigy Sticky &mdash; Wireless SD Upload</h1>
+<h1>Prodigy Sticky &mdash; Wi-Fi Music Player</h1>
 <div class="card meta" id="info">Loading device status...</div>
 
+<div class="card" id="player_card">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <b>Now Playing (Wi-Fi Stream)</b>
+    <span id="np_idx" class="meta">0 / 0</span>
+  </div>
+  <div class="chips" id="play_folders"></div>
+  <div class="np-title" id="np_title">트랙을 선택해 재생하세요</div>
+  <div class="np-sub" id="np_sub">microSD /MUSIC</div>
+  <div class="lyrics" id="lyric_box">
+    <div class="lyric-cur" id="lyric_cur">가사 대기 중</div>
+    <div class="lyric-nxt" id="lyric_nxt"></div>
+  </div>
+  <audio id="player" controls preload="metadata"></audio>
+  <div class="ctrl-row">
+    <button type="button" class="sec" onclick="prevTrack()">&#9198; Prev</button>
+    <button type="button" id="pp_btn" onclick="togglePlay()">&#9654; Play</button>
+    <button type="button" class="sec" onclick="nextTrack(false)">&#9197; Next</button>
+    <button type="button" class="sec" id="shf_btn" onclick="toggleShuffle()">SHF: OFF</button>
+    <button type="button" class="on" id="rep_btn" onclick="cycleRepeat()">REP: ALL</button>
+  </div>
+</div>
+
 <div class="card">
-  <div class="row">
-    <label><b>Destination:</b>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <b>MP3 Music Library (/MUSIC)</b>
+    <button class="sec" onclick="loadMusic()" style="padding:5px 10px;font-size:0.82rem">Refresh</button>
+  </div>
+  <table><thead><tr><th style="width:52px"></th><th>Track</th><th style="width:72px">Size</th><th style="width:52px"></th></tr></thead>
+  <tbody id="music_list"><tr><td colspan="4" class="meta">Loading...</td></tr></tbody></table>
+</div>
+
+<div class="card">
+  <div class="row" style="margin-top:0">
+    <label><b>Upload Destination:</b>
       <select id="dir" onchange="onDirChange()">
         <option value="music">MP3 + LRC Music (/MUSIC/폴더명/*.mp3, *.lrc)</option>
         <option value="updates">Firmware Update (/prodigy/updates/)</option>
@@ -144,15 +198,6 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
     <span id="msg" class="meta"></span>
   </div>
   <div class="bar"><div id="prog"></div></div>
-</div>
-
-<div class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-    <b>MP3 Music Library (/MUSIC)</b>
-    <button class="sec" onclick="loadMusic()" style="padding:5px 10px;font-size:0.82rem">Refresh</button>
-  </div>
-  <table><thead><tr><th>Folder</th><th>Track</th><th>Size</th><th></th></tr></thead>
-  <tbody id="music_list"><tr><td colspan="4" class="meta">Loading...</td></tr></tbody></table>
 </div>
 
 <div class="card">
@@ -185,6 +230,21 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
 
 <script>
 let queue = []; // [{file, sub}]
+let allTracks = [];
+let allFolders = [];
+let activeFolder = '__ALL__';
+let playlist = [];
+let curIdx = -1;
+let shuffleOn = false;
+let repeatMode = 'all'; // 'all' | 'one' | 'off'
+let lrcLines = []; // [{t, text}]
+let lastLrcIdx = -2;
+let playSeq = 0;
+
+const audio = document.getElementById('player');
+const ppBtn = document.getElementById('pp_btn');
+const shfBtn = document.getElementById('shf_btn');
+const repBtn = document.getElementById('rep_btn');
 const drop = document.getElementById('drop');
 const fin = document.getElementById('file');
 const dirpick = document.getElementById('dirpick');
@@ -195,6 +255,241 @@ const prog = document.getElementById('prog');
 function esc(s){
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
+
+function stripExt(n){ return String(n).replace(/\.mp3$/i, ''); }
+
+function parseLrc(raw){
+  const out = [];
+  const lines = String(raw || '').split(/\r?\n/);
+  const re = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  for(const ln of lines){
+    let m, times = [], lastEnd = 0;
+    re.lastIndex = 0;
+    while((m = re.exec(ln)) !== null){
+      const min = parseInt(m[1], 10);
+      const sec = parseInt(m[2], 10);
+      let ms = 0;
+      if(m[3]){
+        ms = parseInt(m[3].padEnd(3, '0').slice(0, 3), 10);
+      }
+      times.push(min * 60 + sec + ms / 1000);
+      lastEnd = re.lastIndex;
+    }
+    const text = ln.slice(lastEnd).trim();
+    if(times.length > 0 && text){
+      for(const t of times) out.push({t, text});
+    }
+  }
+  out.sort((a, b) => a.t - b.t);
+  return out;
+}
+
+function updateLyricsUI(curSec){
+  if(lrcLines.length === 0) return;
+  let idx = -1;
+  for(let i=0; i<lrcLines.length; i++){
+    if(lrcLines[i].t <= curSec + 0.15) idx = i;
+    else break;
+  }
+  if(idx === lastLrcIdx) return;
+  lastLrcIdx = idx;
+  const curEl = document.getElementById('lyric_cur');
+  const nxtEl = document.getElementById('lyric_nxt');
+  if(idx < 0){
+    curEl.textContent = '♪ ...';
+    nxtEl.textContent = lrcLines[0] ? lrcLines[0].text : '';
+  } else {
+    curEl.textContent = lrcLines[idx].text;
+    nxtEl.textContent = (idx + 1 < lrcLines.length) ? lrcLines[idx + 1].text : '';
+  }
+}
+
+function rebuildPlaylist(){
+  const curPath = (curIdx >= 0 && curIdx < playlist.length) ? playlist[curIdx].path : '';
+  playlist = (activeFolder === '__ALL__')
+    ? allTracks.slice()
+    : allTracks.filter(t => (t.folder || '/') === activeFolder);
+  curIdx = curPath ? playlist.findIndex(t => t.path === curPath) : -1;
+  renderFolderPills();
+  renderMusicTable();
+  updateNowPlayingHeader();
+}
+
+function renderFolderPills(){
+  const box = document.getElementById('play_folders');
+  box.innerHTML = '';
+  const mk = (label, val) => {
+    const s = document.createElement('span');
+    s.className = 'chip' + (activeFolder === val ? ' active' : '');
+    s.textContent = label;
+    s.onclick = () => { activeFolder = val; rebuildPlaylist(); };
+    box.appendChild(s);
+  };
+  mk('All (' + allTracks.length + ')', '__ALL__');
+  const counts = {};
+  for(const t of allTracks){
+    const f = t.folder || '/';
+    counts[f] = (counts[f] || 0) + 1;
+  }
+  Object.keys(counts).sort().forEach(fn => mk(fn + ' (' + counts[fn] + ')', fn));
+}
+
+function updateNowPlayingHeader(){
+  document.getElementById('np_idx').textContent = (curIdx >= 0 ? (curIdx + 1) : 0) + ' / ' + playlist.length;
+  if(curIdx >= 0 && curIdx < playlist.length){
+    const t = playlist[curIdx];
+    document.getElementById('np_title').textContent = stripExt(t.name);
+    document.getElementById('np_sub').textContent = (t.folder ? ('/MUSIC/' + t.folder) : '/MUSIC') +
+      ' · ' + (t.size/1024/1024).toFixed(2) + ' MB' + (t.lrc ? ' · LRC' : '');
+  }
+}
+
+function renderMusicTable(){
+  const tb = document.getElementById('music_list');
+  if(playlist.length === 0){
+    tb.innerHTML = '<tr><td colspan="4" class="meta">/MUSIC 폴더가 비어있습니다. 아래에서 MP3를 업로드하세요.</td></tr>';
+    return;
+  }
+  tb.innerHTML = '';
+  playlist.forEach((t, i) => {
+    const tr = document.createElement('tr');
+    if(i === curIdx) tr.className = 'playing';
+    const lrcTag = t.lrc ? '<span class="tag lrc">LRC</span>' : '';
+    const fldTag = t.folder ? '<span class="tag">' + esc(t.folder) + '</span> ' : '';
+    tr.innerHTML = '<td></td>' +
+                   '<td>' + fldTag + '<b>' + esc(stripExt(t.name)) + '</b>' + lrcTag + '</td>' +
+                   '<td>' + (t.size/1024/1024).toFixed(2) + ' MB</td>' +
+                   '<td></td>';
+    const pbtn = document.createElement('button');
+    pbtn.className = 'playbtn';
+    pbtn.textContent = (i === curIdx && !audio.paused) ? '❚❚' : '▶';
+    pbtn.onclick = () => {
+      if(i === curIdx) togglePlay();
+      else playTrack(i);
+    };
+    tr.firstChild.appendChild(pbtn);
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.textContent = 'Del';
+    del.onclick = () => delFile(t.path);
+    tr.lastChild.appendChild(del);
+    tb.appendChild(tr);
+  });
+}
+
+async function playTrack(idx){
+  if(idx < 0 || idx >= playlist.length) return;
+  const seq = ++playSeq;
+  curIdx = idx;
+  const t = playlist[curIdx];
+  lrcLines = [];
+  lastLrcIdx = -2;
+  updateNowPlayingHeader();
+  renderMusicTable();
+
+  // Release any active audio socket on Sticky BEFORE fetching .lrc so single-socket server responds instantly
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+
+  const curEl = document.getElementById('lyric_cur');
+  const nxtEl = document.getElementById('lyric_nxt');
+  if(t.lrc && t.lrc_path){
+    curEl.textContent = '가사 불러오는 중...';
+    nxtEl.textContent = '';
+    try{
+      const r = await fetch('/music_file?path=' + encodeURIComponent(t.lrc_path));
+      if(seq !== playSeq) return;
+      if(r.ok){
+        lrcLines = parseLrc(await r.text());
+        if(lrcLines.length > 0){
+          curEl.textContent = '♪ ...';
+          nxtEl.textContent = lrcLines[0].text;
+        } else {
+          curEl.textContent = '가사 형식 없음';
+        }
+      }
+    }catch(e){
+      if(seq !== playSeq) return;
+      curEl.textContent = '가사 로드 실패';
+    }
+  } else {
+    curEl.textContent = '가사 없음 (.lrc 파일 없음)';
+    nxtEl.textContent = '';
+  }
+  if(seq !== playSeq) return;
+
+  audio.src = '/music_file?path=' + encodeURIComponent(t.path);
+  try{
+    await audio.play();
+  }catch(e){
+    // Autoplay policy or user interrupted
+  }
+  if('mediaSession' in navigator){
+    const raw = stripExt(t.name);
+    const parts = raw.split(' - ');
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: parts[0] || raw,
+      artist: parts.slice(1).join(' - ') || (t.folder || 'Prodigy Sticky'),
+      album: 'Prodigy Sticky /MUSIC'
+    });
+    navigator.mediaSession.setActionHandler('play', () => audio.play());
+    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+    navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+    navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack(false));
+  }
+}
+
+function togglePlay(){
+  if(playlist.length === 0) return;
+  if(curIdx < 0){ playTrack(0); return; }
+  if(audio.paused) audio.play().catch(()=>{});
+  else audio.pause();
+}
+
+function prevTrack(){
+  if(playlist.length === 0) return;
+  if(audio.currentTime > 3){ audio.currentTime = 0; return; }
+  const idx = (curIdx <= 0) ? (playlist.length - 1) : (curIdx - 1);
+  playTrack(idx);
+}
+
+function nextTrack(fromEnded){
+  if(playlist.length === 0) return;
+  if(fromEnded && repeatMode === 'one'){
+    audio.currentTime = 0;
+    audio.play().catch(()=>{});
+    return;
+  }
+  if(shuffleOn && playlist.length > 1){
+    let r = curIdx;
+    while(r === curIdx) r = Math.floor(Math.random() * playlist.length);
+    playTrack(r);
+    return;
+  }
+  if(curIdx + 1 < playlist.length){
+    playTrack(curIdx + 1);
+  } else if(repeatMode === 'all' || !fromEnded){
+    playTrack(0);
+  }
+}
+
+function toggleShuffle(){
+  shuffleOn = !shuffleOn;
+  shfBtn.textContent = 'SHF: ' + (shuffleOn ? 'ON' : 'OFF');
+  shfBtn.className = shuffleOn ? 'on' : 'sec';
+}
+
+function cycleRepeat(){
+  repeatMode = (repeatMode === 'all') ? 'one' : ((repeatMode === 'one') ? 'off' : 'all');
+  repBtn.textContent = 'REP: ' + repeatMode.toUpperCase();
+  repBtn.className = (repeatMode === 'off') ? 'sec' : 'on';
+}
+
+audio.addEventListener('play', () => { ppBtn.textContent = '⏸ Pause'; renderMusicTable(); });
+audio.addEventListener('pause', () => { ppBtn.textContent = '▶ Play'; renderMusicTable(); });
+audio.addEventListener('ended', () => nextTrack(true));
+audio.addEventListener('timeupdate', () => updateLyricsUI(audio.currentTime));
 
 function onDirChange(){
   const d = document.getElementById('dir').value;
@@ -283,8 +578,6 @@ drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = async e => {
   e.preventDefault();
   drop.classList.remove('over');
-  // CRITICAL: Snapshot ALL DataTransfer entries/files SYNCHRONOUSLY before any await,
-  // because browsers clear e.dataTransfer.items immediately after the first await!
   const fallbackFiles = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
   const roots = [];
   if(document.getElementById('dir').value === 'music' && e.dataTransfer.items && e.dataTransfer.items.length){
@@ -360,6 +653,7 @@ function uploadOne(item, idx, total, dir, manualSub){
 
 btn.onclick = async () => {
   if(queue.length === 0) return;
+  audio.pause();
   btn.disabled = true;
   uploadAbort = false;
   cancelBtn.style.display = 'inline-block';
@@ -385,7 +679,6 @@ btn.onclick = async () => {
       }
     }
     if(!done && !uploadAbort) failed.push(queue[i].file.name + ' (' + lastErr + ')');
-    // Brief breather so ESP32 LwIP recycles TCP PCB cleanly across 100+ files
     await new Promise(r => setTimeout(r, 120));
   }
   cancelBtn.style.display = 'none';
@@ -428,34 +721,18 @@ async function loadMusic(){
   try{
     const r = await fetch('/music');
     const d = await r.json();
+    allFolders = d.folders || [];
+    allTracks = d.tracks || [];
     const chips = document.getElementById('folder_chips');
     chips.innerHTML = '';
-    (d.folders || []).forEach(fn => {
+    allFolders.forEach(fn => {
       const b = document.createElement('span');
       b.className = 'chip';
       b.textContent = fn;
       b.onclick = () => { document.getElementById('music_sub').value = fn; };
       chips.appendChild(b);
     });
-    const tb = document.getElementById('music_list');
-    if(!d.tracks || d.tracks.length === 0){
-      tb.innerHTML = '<tr><td colspan="4" class="meta">/MUSIC 폴더가 비어있습니다. 위에서 MP3를 업로드하세요.</td></tr>';
-      return;
-    }
-    tb.innerHTML = '';
-    d.tracks.forEach(t => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = '<td><span class="tag">' + esc(t.folder || '/') + '</span></td>' +
-                     '<td><b>' + esc(t.name) + '</b></td>' +
-                     '<td>' + (t.size/1024/1024).toFixed(2) + ' MB</td>' +
-                     '<td></td>';
-      const del = document.createElement('button');
-      del.className = 'del';
-      del.textContent = 'Del';
-      del.onclick = () => delFile(t.path);
-      tr.lastChild.appendChild(del);
-      tb.appendChild(tr);
-    });
+    rebuildPlaylist();
   }catch(e){
     document.getElementById('music_list').innerHTML = '<tr><td colspan="4" class="meta">Load error: ' + esc(e) + '</td></tr>';
   }
@@ -499,8 +776,7 @@ async function loadStatus(){
   }
 }
 onDirChange();
-loadStatus();
-loadMusic();
+(async () => { await loadMusic(); await loadStatus(); })();
 </script>
 </body>
 </html>)HTML";
@@ -696,6 +972,26 @@ static std::string buildMusicJson() {
   cJSON* folders = cJSON_CreateArray();
   cJSON* tracks = cJSON_CreateArray();
 
+  struct TrackItem {
+    std::string folder;
+    std::string name;
+    std::string path;
+    std::string lrcPath;
+    uint32_t size = 0;
+  };
+  std::vector<std::string> folderList;
+  std::vector<TrackItem> trackList;
+
+  auto findLrcForMp3 = [](const std::string& mp3Path) -> std::string {
+    if (mp3Path.size() <= 4) return "";
+    std::string base = mp3Path.substr(0, mp3Path.size() - 4);
+    std::string p1 = base + ".lrc";
+    if (SdMan.exists(p1.c_str())) return p1;
+    std::string p2 = base + ".LRC";
+    if (SdMan.exists(p2.c_str())) return p2;
+    return "";
+  };
+
   if (storageIsSdReady()) {
     if (!SdMan.exists("/MUSIC")) SdMan.mkdir("/MUSIC");
     FsFile dir;
@@ -708,7 +1004,7 @@ static std::string buildMusicJson() {
         std::string name = nb;
         if (name.empty() || name[0] == '.') { ent.close(); continue; }
         if (ent.isDir()) {
-          cJSON_AddItemToArray(folders, cJSON_CreateString(name.c_str()));
+          folderList.push_back(name);
           std::string subPath = "/MUSIC/" + name;
           FsFile sub;
           if (SdMan.openFileForRead("OTA", subPath.c_str(), sub)) {
@@ -720,13 +1016,12 @@ static std::string buildMusicJson() {
                 std::string fn = fnb;
                 if (fn.size() > 4 && fn[0] != '.' &&
                     strcasecmp(fn.c_str() + fn.size() - 4, ".mp3") == 0) {
-                  cJSON* it = cJSON_CreateObject();
-                  cJSON_AddStringToObject(it, "folder", name.c_str());
-                  cJSON_AddStringToObject(it, "name", fn.c_str());
-                  std::string fp = subPath + "/" + fn;
-                  cJSON_AddStringToObject(it, "path", fp.c_str());
-                  cJSON_AddNumberToObject(it, "size", (double)f.fileSize());
-                  cJSON_AddItemToArray(tracks, it);
+                  TrackItem ti;
+                  ti.folder = name;
+                  ti.name = fn;
+                  ti.path = subPath + "/" + fn;
+                  ti.size = (uint32_t)f.fileSize();
+                  trackList.push_back(std::move(ti));
                   totalTracks++;
                 }
               }
@@ -735,19 +1030,43 @@ static std::string buildMusicJson() {
             sub.close();
           }
         } else if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".mp3") == 0) {
-          cJSON* it = cJSON_CreateObject();
-          cJSON_AddStringToObject(it, "folder", "");
-          cJSON_AddStringToObject(it, "name", name.c_str());
-          std::string fp = "/MUSIC/" + name;
-          cJSON_AddStringToObject(it, "path", fp.c_str());
-          cJSON_AddNumberToObject(it, "size", (double)ent.fileSize());
-          cJSON_AddItemToArray(tracks, it);
+          TrackItem ti;
+          ti.folder = "";
+          ti.name = name;
+          ti.path = "/MUSIC/" + name;
+          ti.size = (uint32_t)ent.fileSize();
+          trackList.push_back(std::move(ti));
           totalTracks++;
         }
         ent.close();
       }
       dir.close();
     }
+    for (auto& ti : trackList) {
+      ti.lrcPath = findLrcForMp3(ti.path);
+    }
+  }
+
+  std::sort(folderList.begin(), folderList.end());
+  std::sort(trackList.begin(), trackList.end(), [](const TrackItem& a, const TrackItem& b) {
+    if (a.folder != b.folder) return a.folder < b.folder;
+    return a.name < b.name;
+  });
+
+  for (const auto& fn : folderList) {
+    cJSON_AddItemToArray(folders, cJSON_CreateString(fn.c_str()));
+  }
+  for (const auto& ti : trackList) {
+    cJSON* it = cJSON_CreateObject();
+    cJSON_AddStringToObject(it, "folder", ti.folder.c_str());
+    cJSON_AddStringToObject(it, "name", ti.name.c_str());
+    cJSON_AddStringToObject(it, "path", ti.path.c_str());
+    cJSON_AddNumberToObject(it, "size", (double)ti.size);
+    cJSON_AddBoolToObject(it, "lrc", !ti.lrcPath.empty());
+    if (!ti.lrcPath.empty()) {
+      cJSON_AddStringToObject(it, "lrc_path", ti.lrcPath.c_str());
+    }
+    cJSON_AddItemToArray(tracks, it);
   }
 
   cJSON_AddItemToObject(root, "folders", folders);
@@ -839,6 +1158,11 @@ static void closeClientClean(bool abortUpload) {
       SdMan.remove(uploadTmpPath.c_str());
     }
   }
+  if (dlFileOpen) {
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    dlFile.close();
+    dlFileOpen = false;
+  }
   if (clientFd >= 0) {
     close(clientFd);
     clientFd = -1;
@@ -851,6 +1175,9 @@ static void closeClientClean(bool abortUpload) {
   uploadExpected = 0;
   uploadReceived = 0;
   uploadBufUsed = 0;
+  dlRemain = 0;
+  dlBufOff = 0;
+  dlBufLen = 0;
 }
 
 static void flushUploadBufToSd() {
@@ -936,9 +1263,10 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     query = target.substr(qpos + 1);
   }
 
-  // Parse Content-Length & Expect: 100-continue
+  // Parse Content-Length, Expect: 100-continue, and Range:
   size_t contentLen = 0;
   bool expect100 = false;
+  std::string rangeHdr;
   size_t pos = lineEnd + 2;
   while (pos < headers.size()) {
     size_t next = headers.find("\r\n", pos);
@@ -948,6 +1276,8 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
       contentLen = (size_t)strtoul(h.c_str() + 15, nullptr, 10);
     } else if (strncasecmp(h.c_str(), "Expect:", 7) == 0 && strcasestr(h.c_str(), "100-continue")) {
       expect100 = true;
+    } else if (strncasecmp(h.c_str(), "Range:", 6) == 0) {
+      rangeHdr = h.substr(6);
     }
     pos = next + 2;
   }
@@ -956,8 +1286,8 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     const char* resp =
         "HTTP/1.1 204 No Content\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type\r\n"
+        "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Range\r\n"
         "Connection: close\r\n\r\n";
     sendAllBlocking(clientFd, resp, strlen(resp));
     closeClientClean(false);
@@ -1008,6 +1338,127 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     std::string js = buildMusicJson();
     sendHttpResponse(clientFd, 200, "OK", "application/json", js.c_str(), js.size());
     closeClientClean(false);
+    return;
+  }
+
+  if ((method == "GET" || method == "HEAD") && path == "/music_file") {
+    std::string reqPath = queryParam(query, "path");
+    bool isMp3 = (reqPath.size() > 4 && strcasecmp(reqPath.c_str() + reqPath.size() - 4, ".mp3") == 0);
+    bool isLrc = (reqPath.size() > 4 && strcasecmp(reqPath.c_str() + reqPath.size() - 4, ".lrc") == 0);
+    bool allowed = (reqPath.rfind("/MUSIC/", 0) == 0) &&
+                   (reqPath.find("..") == std::string::npos) &&
+                   (isMp3 || isLrc);
+    if (!allowed || !storageIsSdReady()) {
+      const char* msg = "Invalid music path";
+      sendHttpResponse(clientFd, 400, "Bad Request", "text/plain", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+
+    while (gRenderer.isRefreshing()) { gRenderer.pollRefresh(); delay(2); }
+    if (!SdMan.openFileForRead("OTA", reqPath.c_str(), dlFile)) {
+      const char* msg = "File not found";
+      sendHttpResponse(clientFd, 404, "Not Found", "text/plain", msg, strlen(msg));
+      closeClientClean(false);
+      return;
+    }
+    dlFileOpen = true;
+    size_t fileSize = (size_t)dlFile.fileSize();
+    const char* mime = isLrc ? "text/plain; charset=utf-8" : "audio/mpeg";
+
+    bool hasRange = false;
+    size_t startByte = 0;
+    size_t endByte = (fileSize > 0) ? (fileSize - 1) : 0;
+
+    if (!rangeHdr.empty() && fileSize > 0) {
+      const char* bpos = strcasestr(rangeHdr.c_str(), "bytes=");
+      if (bpos) {
+        bpos += 6;
+        while (*bpos == ' ') bpos++;
+        const char* dash = strchr(bpos, '-');
+        if (dash) {
+          hasRange = true;
+          if (dash == bpos) {
+            // Suffix range: bytes=-N
+            size_t suffix = (size_t)strtoul(dash + 1, nullptr, 10);
+            if (suffix == 0) suffix = 1;
+            startByte = (suffix >= fileSize) ? 0 : (fileSize - suffix);
+            endByte = fileSize - 1;
+          } else {
+            startByte = (size_t)strtoul(bpos, nullptr, 10);
+            if (*(dash + 1) >= '0' && *(dash + 1) <= '9') {
+              endByte = (size_t)strtoul(dash + 1, nullptr, 10);
+            } else {
+              endByte = fileSize - 1;
+            }
+          }
+          if (startByte >= fileSize) {
+            char hdr416[220];
+            int hlen = snprintf(hdr416, sizeof(hdr416),
+                                "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                "Content-Range: bytes */%u\r\n"
+                                "Content-Length: 0\r\n"
+                                "Access-Control-Allow-Origin: *\r\n"
+                                "Connection: close\r\n\r\n",
+                                (unsigned)fileSize);
+            sendAllBlocking(clientFd, hdr416, (size_t)hlen);
+            closeClientClean(false);
+            return;
+          }
+          if (endByte >= fileSize) endByte = fileSize - 1;
+          if (endByte < startByte) endByte = startByte;
+          // Cap audio 206 chunks to 512KB so playback is seamless AND the single-socket
+          // server frees up immediately between chunks for skip/seek/LRC/upload!
+          if (isMp3 && (endByte - startByte + 1) > STREAM_RANGE_CAP) {
+            endByte = startByte + STREAM_RANGE_CAP - 1;
+          }
+        }
+      }
+    }
+
+    size_t sendLen = (fileSize > 0) ? (endByte - startByte + 1) : 0;
+    char hdr[420];
+    int hlen = 0;
+    if (hasRange) {
+      hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 206 Partial Content\r\n"
+                      "Content-Type: %s\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "Content-Range: bytes %u-%u/%u\r\n"
+                      "Content-Length: %u\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Connection: close\r\n\r\n",
+                      mime, (unsigned)startByte, (unsigned)endByte, (unsigned)fileSize, (unsigned)sendLen);
+    } else {
+      hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: %s\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "Content-Length: %u\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Connection: close\r\n\r\n",
+                      mime, (unsigned)sendLen);
+    }
+    sendAllBlocking(clientFd, hdr, (size_t)hlen);
+
+    if (method == "HEAD" || sendLen == 0) {
+      shutdown(clientFd, SHUT_WR);
+      closeClientClean(false);
+      return;
+    }
+    if (startByte > 0 && !dlFile.seekSet(startByte)) {
+      closeClientClean(false);
+      return;
+    }
+
+    dlRemain = sendLen;
+    dlBufOff = 0;
+    dlBufLen = 0;
+    clientState = HttpClientState::STREAM_DOWNLOAD;
+    clientLastActivityMs = millis();
+    screensaverNoteActivity();
     return;
   }
 
@@ -1258,7 +1709,8 @@ bool otaServerIsRunning() {
 }
 
 bool otaServerIsReceiving() {
-  return clientState == HttpClientState::STREAM_UPLOAD;
+  return clientState == HttpClientState::STREAM_UPLOAD ||
+         clientState == HttpClientState::STREAM_DOWNLOAD;
 }
 
 std::string otaServerUrlShort() {
@@ -1299,7 +1751,7 @@ void otaServerStart() {
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(OTA_HTTP_PORT);
 
-  if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(fd, 2) < 0) {
+  if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 || listen(fd, 4) < 0) {
     Serial.printf("[OTA-SRV] bind/listen failed errno=%d\n", errno);
     close(fd);
     otaStatus = "Failed to bind port 8080";
@@ -1356,6 +1808,8 @@ void otaUpdateLoop() {
       setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       int rcvBuf = 32768;
       setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+      int sndBuf = 32768;
+      setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
       int flags = fcntl(cfd, F_GETFL, 0);
       if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
       clientFd = cfd;
@@ -1455,6 +1909,60 @@ void otaUpdateLoop() {
         if (gScreen == AppScreen::OTA_UPDATE) gScreenDirty = true;
       }
       finishUploadIfComplete();
+    }
+    return;
+  }
+
+  if (clientState == HttpClientState::STREAM_DOWNLOAD) {
+    size_t chunkCap = (uploadBuf && uploadBufCap > 0) ? (uploadBufCap > 32768 ? 32768 : uploadBufCap) : 0;
+    if (chunkCap == 0 || !dlFileOpen) {
+      closeClientClean(false);
+      return;
+    }
+    for (int iter = 0; iter < 32 && clientState == HttpClientState::STREAM_DOWNLOAD; iter++) {
+      if (dlBufOff >= dlBufLen) {
+        if (dlRemain == 0) {
+          shutdown(clientFd, SHUT_WR);
+          char drain[32];
+          unsigned long w0 = millis();
+          while (millis() - w0 < 30) {
+            int r = recv(clientFd, drain, sizeof(drain), MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+            delay(1);
+          }
+          closeClientClean(false);
+          break;
+        }
+        if (gRenderer.isRefreshing()) break;  // Shared SPI2 safety
+        size_t want = (dlRemain < chunkCap) ? dlRemain : chunkCap;
+        int nr = dlFile.read(uploadBuf, want);
+        if (nr <= 0) {
+          closeClientClean(false);
+          break;
+        }
+        dlBufOff = 0;
+        dlBufLen = (size_t)nr;
+        dlRemain -= (size_t)nr;
+      }
+
+      size_t avail = dlBufLen - dlBufOff;
+      int ns = send(clientFd, uploadBuf + dlBufOff, avail, MSG_DONTWAIT);
+      if (ns > 0) {
+        dlBufOff += (size_t)ns;
+        clientLastActivityMs = millis();
+        screensaverNoteActivity();
+      } else if (ns < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        // Detect peer FIN while TX window is full (e.g. browser aborted track/seeked)
+        char peekByte;
+        int pr = recv(clientFd, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+          closeClientClean(false);
+        }
+        break;
+      } else {
+        closeClientClean(false);
+        break;
+      }
     }
   }
 }
@@ -1592,7 +2100,7 @@ void drawOtaUpdateScreen(GfxRenderer& r, HalGPIO& gpio) {
 
   r.clearScreen();
   if (gConfig.darkMode) uiFillRect(r, 0, 0, sw, sh, true);
-  uiDrawStatusBar(r, gpio, "Firmware Update (SD)");
+  uiDrawStatusBar(r, gpio, "Wi-Fi Music & Firmware");
 
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* nextSlot = esp_ota_get_next_update_partition(running);
@@ -1626,7 +2134,7 @@ void drawOtaUpdateScreen(GfxRenderer& r, HalGPIO& gpio) {
     uiText(r, FONT_SMALL, 10, y, url2, sw - 20, tc);
     y += 19;
   } else {
-    uiText(r, FONT_SMALL, 10, y, "Upload Server: OFF (Tap 'Srv ON' to upload from PC)", sw - 20, tc);
+    uiText(r, FONT_SMALL, 10, y, "Server: OFF (Tap 'Srv ON' for Wi-Fi Music & Upload)", sw - 20, tc);
     y += 22;
   }
 
@@ -1643,8 +2151,8 @@ void drawOtaUpdateScreen(GfxRenderer& r, HalGPIO& gpio) {
   if (updateFiles.empty()) {
     uiText(r, FONT_UI, 14, listTop + 12, "No .bin files on microSD", sw - 28, tc, EpdFontFamily::BOLD);
     uiText(r, FONT_SMALL, 14, listTop + 40, "1. Tap 'Srv ON' below", sw - 28, tc);
-    uiText(r, FONT_SMALL, 14, listTop + 62, "2. Open Tailscale URL on PC & upload firmware.bin", sw - 28, tc);
-    uiText(r, FONT_SMALL, 14, listTop + 84, "3. Select file here & tap 'Update'", sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 62, "2. Open URL on phone/PC to play /MUSIC or upload files", sw - 28, tc);
+    uiText(r, FONT_SMALL, 14, listTop + 84, "3. Upload firmware.bin & tap 'Update' to flash", sw - 28, tc);
   } else {
     int startIdx = (updateSel >= maxVis) ? (updateSel - maxVis + 1) : 0;
     for (int i = 0; i < maxVis && (startIdx + i) < (int)updateFiles.size(); i++) {

@@ -36,11 +36,6 @@ struct ScreensaverSnap {
   bool usbOn = false;
   uint16_t ssMin = 5;
   bool batAutoSleep = true;
-  bool musicActive = false;
-  bool musicPlaying = false;
-  char musicTitle[64] = "";
-  char musicSub[48] = "";
-  char musicLyric[96] = "";
 };
 
 // Draw either live Desk Screensaver (sleepCover=false) or Deep Sleep Cover (sleepCover=true).

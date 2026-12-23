@@ -1,6 +1,5 @@
 #include "sd_launcher.h"
 #include "sudoku_app.h"
-#include "mp3_app.h"
 #include "ui_core.h"
 #include "storage_mgr.h"
 
@@ -189,18 +188,12 @@ static void flashAndBootApp(GfxRenderer& r, HalGPIO& gpio, int idx) {
   esp_restart();
 }
 
-static constexpr int BUILTIN_APP_COUNT = 2;  // 0: Sudoku 9x9, 1: MP3 Player (iPod)
+static constexpr int BUILTIN_APP_COUNT = 1;  // 0: Built-in Sudoku 9x9
 
 static void launchSelectedSdApp(GfxRenderer& r, HalGPIO& gpio) {
   if (sdAppSel == 0) {
     gScreen = AppScreen::SUDOKU;
     sudokuOnEnter();
-    gScreenDirty = true;
-    return;
-  }
-  if (sdAppSel == 1) {
-    gScreen = AppScreen::MP3_PLAYER;
-    mp3OnEnter();
     gScreenDirty = true;
     return;
   }
@@ -247,11 +240,6 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
              "[Game] Sudoku 9x9 (1-9)", sw - 118, sel ? !tc : tc, EpdFontFamily::BOLD);
       uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2),
                   "Built-in", sel ? !tc : tc, EpdFontFamily::REGULAR, 96);
-    } else if (idx == 1) {
-      uiText(r, FONT_UI, 14, uiCenterY(r, FONT_UI, y, lineH - 2),
-             "[Audio] MP3 Player (iPod)", sw - 148, sel ? !tc : tc, EpdFontFamily::BOLD);
-      uiRightText(r, FONT_SMALL, sw - 14, uiCenterY(r, FONT_SMALL, y, lineH - 2),
-                  mp3StatusShort(), sel ? !tc : tc, EpdFontFamily::REGULAR, 128);
     } else {
       const auto& a = sdApps[idx - BUILTIN_APP_COUNT];
       char label[80];
@@ -274,7 +262,7 @@ void drawSdAppsScreen(GfxRenderer& r, HalGPIO& gpio) {
     }
   }
 
-  uiDrawBottomBar(r, "Rescan", "Boot ota0", "Home", (sdAppSel < BUILTIN_APP_COUNT) ? "Open" : "Sideload");
+  uiDrawBottomBar(r, "Rescan", "Boot ota0", "Home", sdAppSel == 0 ? "Play" : "Sideload");
 }
 
 void handleSdAppsTap(GfxRenderer& r, int x, int y) {

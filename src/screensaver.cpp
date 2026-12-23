@@ -5,7 +5,6 @@
 #include "tailscale_mgr.h"
 #include "wifi_mgr.h"
 #include "notes_app.h"
-#include "mp3_app.h"
 #include "ota_update.h"
 #include "korean_font.h"
 
@@ -192,12 +191,10 @@ AppScreen screensaverGetReturnScreen() {
 bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
   unsigned long now = millis();
 
-  // While on live Desk Screensaver: update clock every minute, cycle SD photos,
-  // and partially refresh ONLY the Now Playing area whenever the MP3 track changes.
+  // While on live Desk Screensaver: update clock every minute & cycle SD photos every 10 min
   if (gScreen == AppScreen::SCREENSAVER) {
     // If USB was unplugged while on Desk Screensaver & batteryAutoSleep is enabled -> sleep after timeout
-    // (Never sleep while MP3 audio is actively playing!)
-    if (!screensaverIsUsbPowered(gpio) && gConfig.batteryAutoSleep && !blockSleep && !mp3IsPlaying() &&
+    if (!screensaverIsUsbPowered(gpio) && gConfig.batteryAutoSleep && !blockSleep &&
         gConfig.screensaverMin > 0) {
       unsigned long idleMs = now - lastActivityMs;
       if (idleMs >= (unsigned long)gConfig.screensaverMin * 60000UL) {
@@ -205,16 +202,11 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
       }
     }
 
-    // While an HTTP SD upload is actively streaming, defer clock/photo redraws
+    // While an HTTP SD upload/stream is active, defer clock/photo redraws
     // so E-Ink/SD never contend on SPI2 mid-transfer.
     if (otaServerIsReceiving()) {
       lastActivityMs = now;
       return false;
-    }
-
-    // Track changed while locked -> differential FAST_REFRESH updates ONLY the changed track area!
-    if (mp3ConsumeTrackChanged()) {
-      gScreenDirty = true;
     }
 
     time_t tnow = time(nullptr);
@@ -243,8 +235,8 @@ bool screensaverLoop(const HalGPIO& gpio, bool blockSleep) {
     return false;
   }
 
-  // Never auto-lock or auto-sleep while MP3 playback or Wireless SD Upload Server is active!
-  if (mp3IsPlaying() || otaServerIsRunning()) {
+  // Never auto-lock or auto-sleep while Wi-Fi Music / SD Server is active!
+  if (otaServerIsRunning()) {
     lastActivityMs = now;
     return false;
   }
@@ -458,10 +450,9 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
   int digitH = landscape ? 164 : 144;
   int stroke = landscape ? 18 : 15;
   bool minimal = (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::MINIMAL);
-  bool showMusic = (!sleepCover && snap.musicActive);
   int clockY = landscape
-                   ? ((minimal && !showMusic) ? (sh / 2 - digitH / 2 - 22) : 64)
-                   : ((minimal && !showMusic) ? (sh / 2 - digitH / 2 - 40) : 136);
+                   ? (minimal ? (sh / 2 - digitH / 2 - 22) : 64)
+                   : (minimal ? (sh / 2 - digitH / 2 - 40) : 136);
   drawBigTime(r, sw / 2, clockY, digitW, digitH, stroke, snap.timeStr, tc);
 
   // Date centered below clock
@@ -479,51 +470,8 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
     envY += 32;
   }
 
-  // Live MP3 Now Playing Card (on lock screen; only this region updates when track/lyric changes!)
-  if (showMusic) {
-    bool hasLyric = (snap.musicLyric[0] != '\0');
-    int cardX = 24;
-    int cardW = sw - 48;
-    int npH = landscape ? (hasLyric ? 96 : 88) : (hasLyric ? 104 : 82);
-    int npY = landscape ? (sh - npH - 48)
-                        : (minimal ? (sh - npH - 54) : (sh - 154 - 52 - npH - 12));
-    if (npY < envY + 6) npY = envY + 6;
-    r.drawRect(cardX, npY, cardW, npH, tc);
-    r.drawRect(cardX + 1, npY + 1, cardW - 2, npH - 2, tc);
-    uiFillRect(r, cardX + 2, npY + 2, cardW - 4, 24, tc);
-    uiText(r, FONT_SMALL, cardX + 10, npY + 6,
-           snap.musicPlaying ? "NOW PLAYING" : "PAUSED",
-           cardW / 2, !tc, EpdFontFamily::BOLD);
-    if (hasLyric) {
-      uiRightText(r, FONT_SMALL, cardX + cardW - 10, npY + 6,
-                  snap.musicSub, !tc, EpdFontFamily::REGULAR, cardW / 2 - 12);
-      uiText(r, FONT_SMALL, cardX + 12, npY + 32,
-             snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
-             cardW - 24, tc, EpdFontFamily::BOLD);
-      uiLine(r, cardX + 10, npY + 54, cardX + cardW - 10, npY + 54, tc);
-      // Synced LRC Lyric line (centered crisp 16px Korean/ASCII)
-      int lyY = npY + (npH - 54 - 16) / 2 + 54;
-      int tw = 0;
-      const char* lp = snap.musicLyric;
-      while (*lp) {
-        uint32_t cp = nextUtf8Codepoint(lp);
-        tw += (cp < 0x80) ? 8 : 16;
-      }
-      int lx = cardX + 12;
-      if (tw < cardW - 24) lx = cardX + (cardW - tw) / 2;
-      drawUtf8Mono(r, lx, lyY, snap.musicLyric, cardW - 24, tc);
-    } else {
-      uiText(r, FONT_UI, cardX + 12, npY + 32,
-             snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
-             cardW - 24, tc, EpdFontFamily::BOLD);
-      uiText(r, FONT_SMALL, cardX + 12, npY + 58,
-             snap.musicSub, cardW - 24, tc);
-    }
-  }
-
   // Info Dashboard Card (Clock + Info style — local live sensors & battery)
-  // In Landscape with active music, the Now Playing card occupies the bottom slot cleanly.
-  if (!minimal && !(landscape && showMusic)) {
+  if (!minimal) {
     int cardX = 24;
     int cardW = sw - 48;
     int cardH = landscape ? 94 : 154;
@@ -603,13 +551,6 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
   snap.usbOn = screensaverIsUsbPowered(gpio);
   snap.ssMin = gConfig.screensaverMin;
   snap.batAutoSleep = gConfig.batteryAutoSleep;
-  snap.musicActive = (!sleepCover && mp3HasActiveTrack());
-  if (snap.musicActive) {
-    mp3GetNowPlaying(snap.musicTitle, sizeof(snap.musicTitle),
-                     snap.musicSub, sizeof(snap.musicSub),
-                     snap.musicPlaying,
-                     snap.musicLyric, sizeof(snap.musicLyric));
-  }
 
   // Style 1: microSD Photo Frame (/prodigy/photos/*.bmp)
   if (gConfig.screensaverStyle == (uint8_t)ScreensaverStyle::SD_PHOTOS) {
@@ -617,18 +558,6 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
     if (!photoPaths.empty()) {
       r.clearScreen();  // Photo always draws on crisp white paper
       if (drawBmpPhoto(r, photoPaths[photoIndex % (int)photoPaths.size()])) {
-        if (snap.musicActive) {
-          char mpill[96];
-          snprintf(mpill, sizeof(mpill), "%s %s",
-                   snap.musicPlaying ? "[>]" : "[||]", snap.musicTitle);
-          int mw = sw - 36;
-          int mx = 18;
-          int my = sh - 74;
-          uiFillRect(r, mx, my, mw, 30, false);
-          r.drawRect(mx, my, mw, 30, true);
-          r.drawRect(mx + 1, my + 1, mw - 2, 28, true);
-          uiText(r, FONT_SMALL, mx + 10, my + 7, mpill, mw - 20, true, EpdFontFamily::BOLD);
-        }
         char pill[64];
         if (sleepCover) {
           snprintf(pill, sizeof(pill), "%s | Sleeping", snap.dateStr);

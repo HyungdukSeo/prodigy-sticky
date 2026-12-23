@@ -26,7 +26,6 @@ enum class AppScreen : uint8_t {
   BUS_ARRIVAL,
   BUS_STOPS,
   SUDOKU,
-  MP3_PLAYER,
   OTA_UPDATE,
   SCREENSAVER,
   VOICE_NOTE
