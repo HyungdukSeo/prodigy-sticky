@@ -87,13 +87,24 @@ static volatile bool pendingPrevTrack = false;
 static volatile bool pendingTogglePlay = false;
 static volatile bool pendingTrackEnded = false;
 static volatile bool pendingWifiSyncPos = false;
-static volatile int wifiReportedPosSec = 0;
+static volatile int wifiReportedPosMs = 0;
 static volatile int wifiReportedDurSec = 0;
 
 static volatile uint32_t decodedElapsedSec = 0;
 static volatile uint32_t estimatedDurSec = 0;
+static uint32_t playBasePosMs = 0;
+static unsigned long playBaseTickMs = 0;
 static unsigned long lastUiTickMs = 0;
 static unsigned long lastElapsedShown = 999999;
+
+// Synced LRC lyrics state (loaded from matching .lrc file alongside .mp3)
+struct LrcLine {
+  uint32_t timeMs = 0;
+  std::string text;
+};
+static std::vector<LrcLine> curLyrics;
+static int curLyricIdx = -1;
+static unsigned long lastLyricRefreshMs = 0;
 
 // Folder browser state
 static std::string browseDir = "/MUSIC";
@@ -535,13 +546,132 @@ static void closePlayFile() {
   }
 }
 
+static uint32_t getPlaybackPosMs() {
+  if (playing && !paused) {
+    uint32_t pos = playBasePosMs + (uint32_t)(millis() - playBaseTickMs);
+    if (estimatedDurSec > 0) {
+      uint32_t cap = (estimatedDurSec + 2u) * 1000u;
+      if (pos > cap) pos = cap;
+    }
+    return pos;
+  }
+  return playBasePosMs;
+}
+
+static void loadLrcForTrack(const std::string& mp3Path) {
+  std::vector<LrcLine> parsed;
+  int32_t offsetMs = 0;
+
+  if (storageIsSdReady() && mp3Path.size() > 4) {
+    std::string base = mp3Path.substr(0, mp3Path.size() - 4);
+    std::string lrcPath = base + ".lrc";
+    FsFile f;
+    bool opened = SdMan.openFileForRead("MP3L", lrcPath.c_str(), f);
+    if (!opened) {
+      lrcPath = base + ".LRC";
+      opened = SdMan.openFileForRead("MP3L", lrcPath.c_str(), f);
+    }
+    if (opened) {
+      uint32_t fsz = (uint32_t)f.fileSize();
+      if (fsz > 32768) fsz = 32768;
+      char* buf = (char*)heap_caps_malloc(fsz + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!buf) buf = (char*)malloc(fsz + 1);
+      if (buf) {
+        int n = f.read((uint8_t*)buf, fsz);
+        if (n > 0) {
+          buf[n] = '\0';
+          const char* p = buf;
+          // Strip UTF-8 BOM if present
+          if (n >= 3 && (uint8_t)p[0] == 0xEF && (uint8_t)p[1] == 0xBB && (uint8_t)p[2] == 0xBF) {
+            p += 3;
+          }
+          while (*p) {
+            const char* eol = p;
+            while (*eol && *eol != '\n' && *eol != '\r') eol++;
+            std::string line(p, (size_t)(eol - p));
+            p = eol;
+            while (*p == '\r' || *p == '\n') p++;
+
+            // Parse optional [offset:+/-ms] metadata tag
+            if (line.size() > 9 && strncasecmp(line.c_str(), "[offset:", 8) == 0) {
+              offsetMs = atoi(line.c_str() + 8);
+              continue;
+            }
+
+            // Collect one or more [mm:ss.xx] / [mm:ss.xxx] / [mm:ss] timestamps at start of line
+            std::vector<uint32_t> stamps;
+            size_t pos = 0;
+            while (pos < line.size() && line[pos] == '[') {
+              size_t close = line.find(']', pos + 1);
+              if (close == std::string::npos) break;
+              std::string tag = line.substr(pos + 1, close - pos - 1);
+              unsigned mm = 0, ss = 0;
+              size_t colon = tag.find(':');
+              if (colon != std::string::npos && colon >= 1 && colon <= 3 &&
+                  tag[0] >= '0' && tag[0] <= '9') {
+                mm = (unsigned)atoi(tag.substr(0, colon).c_str());
+                std::string secPart = tag.substr(colon + 1);
+                size_t dot = secPart.find('.');
+                if (dot == std::string::npos) dot = secPart.find(':');
+                uint32_t fracMs = 0;
+                if (dot != std::string::npos) {
+                  ss = (unsigned)atoi(secPart.substr(0, dot).c_str());
+                  std::string frac = secPart.substr(dot + 1);
+                  if (frac.size() == 1) fracMs = (uint32_t)atoi(frac.c_str()) * 100u;
+                  else if (frac.size() == 2) fracMs = (uint32_t)atoi(frac.c_str()) * 10u;
+                  else if (frac.size() >= 3) fracMs = (uint32_t)atoi(frac.substr(0, 3).c_str());
+                } else {
+                  ss = (unsigned)atoi(secPart.c_str());
+                }
+                stamps.push_back((uint32_t)mm * 60000u + (uint32_t)ss * 1000u + fracMs);
+                pos = close + 1;
+              } else {
+                break;
+              }
+            }
+            if (!stamps.empty()) {
+              std::string text = line.substr(pos);
+              while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.erase(text.begin());
+              while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.pop_back();
+              for (uint32_t st : stamps) {
+                int32_t adj = (int32_t)st + offsetMs;
+                if (adj < 0) adj = 0;
+                LrcLine ll;
+                ll.timeMs = (uint32_t)adj;
+                ll.text = text;
+                parsed.push_back(std::move(ll));
+              }
+            }
+          }
+        }
+        free(buf);
+      }
+      f.close();
+      if (!parsed.empty()) {
+        std::stable_sort(parsed.begin(), parsed.end(), [](const LrcLine& a, const LrcLine& b) {
+          return a.timeMs < b.timeMs;
+        });
+        Serial.printf("[MP3] Loaded %u LRC lines from %s\n", (unsigned)parsed.size(), lrcPath.c_str());
+      }
+    }
+  }
+
+  xSemaphoreTake(mp3Mutex, portMAX_DELAY);
+  curLyrics = std::move(parsed);
+  curLyricIdx = -1;
+  xSemaphoreGive(mp3Mutex);
+  lastLyricRefreshMs = 0;
+}
+
 static void openCurrentTrackForPlayback(bool autoPlay) {
   closePlayFile();
   mp3RingClear();
   decodedElapsedSec = 0;
   estimatedDurSec = 0;
-  wifiReportedPosSec = 0;
+  wifiReportedPosMs = 0;
   wifiReportedDurSec = 0;
+  playBasePosMs = 0;
+  playBaseTickMs = millis();
   lastElapsedShown = 999999;
 
   xSemaphoreTake(mp3Mutex, portMAX_DELAY);
@@ -567,8 +697,13 @@ static void openCurrentTrackForPlayback(bool autoPlay) {
     mp3Eof = true;
   }
 
+  // Load matching .lrc synced lyrics file if present alongside the .mp3
+  loadLrcForTrack(path);
+
   playing = autoPlay;
   paused = !autoPlay;
+  playBasePosMs = 0;
+  playBaseTickMs = millis();
   trackChangedLock = true;
   gScreenDirty = true;
   Serial.printf("[MP3] Track #%u: %s (%s)\n", (unsigned)trackSeq, path.c_str(), autoPlay ? "PLAY" : "PAUSE");
@@ -670,7 +805,10 @@ static const char MP3_WEB_HTML[] = R"HTML(<!DOCTYPE html>
 body{font-family:-apple-system,sans-serif;background:#111;color:#fff;margin:0;padding:20px;text-align:center}
 .card{max-width:400px;margin:0 auto;background:#1c1c1e;border-radius:20px;padding:24px;border:1px solid #333}
 .title{font-size:22px;font-weight:700;margin:10px 0 4px;word-break:break-word}
-.sub{color:#aaa;font-size:14px;margin-bottom:18px}
+.sub{color:#aaa;font-size:14px;margin-bottom:12px}
+.lbox{background:#121214;border:1px solid #2c2c2e;border-radius:12px;padding:12px;margin:10px 0 14px;min-height:46px}
+.lyr{font-size:16px;font-weight:700;color:#fff;line-height:1.4}
+.nlyr{font-size:13px;color:#8e8e93;margin-top:4px;line-height:1.3}
 .row{display:flex;gap:10px;justify-content:center;margin:14px 0}
 button{flex:1;padding:14px;font-size:16px;font-weight:600;border-radius:12px;border:none;background:#2c2c2e;color:#fff;cursor:pointer}
 button.pri{background:#fff;color:#000}
@@ -681,6 +819,10 @@ audio{width:100%;margin-top:12px}
   <div style="font-size:12px;letter-spacing:2px;color:#8e8e93">PRODIGY STICKY MP3</div>
   <div class="title" id="t">Waiting for track...</div>
   <div class="sub" id="s">Open MP3 Player on Sticky</div>
+  <div class="lbox" id="lb" style="display:none">
+    <div class="lyr" id="ly"></div>
+    <div class="nlyr" id="nly"></div>
+  </div>
   <button class="pri" id="en" onclick="enableAudio()" style="width:100%;margin-bottom:10px">Tap Once to Enable Audio</button>
   <audio id="a" controls preload="auto"></audio>
   <div class="row">
@@ -698,17 +840,29 @@ function enableAudio(){
   if(curSeq>0 && a.src){ a.play().catch(()=>{}); }
 }
 async function cmd(c){ try{ await fetch('/cmd?a='+c,{method:'POST'}); poll(); }catch(e){} }
-a.addEventListener('ended',()=>{ cmd('ended'); });
-setInterval(()=>{
-  if(enabled && !a.paused && a.duration>0){
-    fetch('/cmd?a=pos&p='+Math.floor(a.currentTime)+'&d='+Math.floor(a.duration),{method:'POST'}).catch(()=>{});
+function syncPos(){
+  if(enabled && a.duration>0){
+    const ms=Math.floor(a.currentTime*1000);
+    fetch('/cmd?a=pos&ms='+ms+'&d='+Math.floor(a.duration),{method:'POST'}).catch(()=>{});
   }
-}, 2000);
+}
+a.addEventListener('ended',()=>{ cmd('ended'); });
+a.addEventListener('seeked', syncPos);
+a.addEventListener('playing', syncPos);
+setInterval(()=>{ if(!a.paused) syncPos(); }, 1500);
 async function poll(){
   try{
     const r=await fetch('/status'); const j=await r.json();
     document.getElementById('t').textContent=j.title||'No Track';
     document.getElementById('s').textContent=(j.artist||j.folder||'')+'  ['+j.idx+'/'+j.total+']';
+    const lb=document.getElementById('lb');
+    if(j.lrc){
+      lb.style.display='block';
+      document.getElementById('ly').textContent=j.lyric||'♪';
+      document.getElementById('nly').textContent=j.next_lyric||'';
+    } else {
+      lb.style.display='none';
+    }
     document.getElementById('st').textContent=j.state.toUpperCase()+' | SHF:'+(j.shf?'ON':'OFF')+' | REP:'+j.rep+' | VOL:'+j.vol+'%';
     a.volume=Math.max(0,Math.min(1,(j.vol||80)/100));
     if(j.seq!==curSeq && j.seq>0){
@@ -740,8 +894,9 @@ static esp_err_t handleHttpRoot(httpd_req_t* req) {
 }
 
 static esp_err_t handleHttpStatus(httpd_req_t* req) {
-  std::string title, artist, folder;
+  std::string title, artist, folder, curLyr, nextLyr;
   int idx = 0, total = 0;
+  bool hasLrc = false;
   uint32_t seq = 0;
   xSemaphoreTake(mp3Mutex, portMAX_DELAY);
   const Mp3TrackInfo* tr = currentTrackPtr();
@@ -753,18 +908,30 @@ static esp_err_t handleHttpStatus(httpd_req_t* req) {
   total = (int)playlist.size();
   folder = activeFolderLabel;
   seq = trackSeq;
+  hasLrc = !curLyrics.empty();
+  if (hasLrc) {
+    if (curLyricIdx >= 0 && curLyricIdx < (int)curLyrics.size()) {
+      curLyr = curLyrics[curLyricIdx].text;
+    }
+    int ni = curLyricIdx + 1;
+    if (ni >= 0 && ni < (int)curLyrics.size()) {
+      nextLyr = curLyrics[ni].text;
+    }
+  }
   xSemaphoreGive(mp3Mutex);
 
   const char* stStr = playing ? (paused ? "pause" : "play") : "stop";
   const char* repStr = (repeatMode == Mp3Repeat::ONE) ? "ONE"
                        : ((repeatMode == Mp3Repeat::ALL) ? "ALL" : "OFF");
 
-  char buf[384];
+  char buf[768];
   snprintf(buf, sizeof(buf),
            "{\"seq\":%u,\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\","
-           "\"folder\":\"%s\",\"idx\":%d,\"total\":%d,\"vol\":%d,\"shf\":%d,\"rep\":\"%s\"}",
+           "\"folder\":\"%s\",\"idx\":%d,\"total\":%d,\"vol\":%d,\"shf\":%d,\"rep\":\"%s\","
+           "\"lrc\":%d,\"lyric\":\"%s\",\"next_lyric\":\"%s\"}",
            (unsigned)seq, stStr, jsonEscape(title).c_str(), jsonEscape(artist).c_str(),
-           jsonEscape(folder).c_str(), idx, total, volumePct, shuffleMode ? 1 : 0, repStr);
+           jsonEscape(folder).c_str(), idx, total, volumePct, shuffleMode ? 1 : 0, repStr,
+           hasLrc ? 1 : 0, jsonEscape(curLyr).c_str(), jsonEscape(nextLyr).c_str());
   httpd_resp_set_type(req, "application/json; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
@@ -780,8 +947,12 @@ static esp_err_t handleHttpCmd(httpd_req_t* req) {
       else if (strcmp(act, "prev") == 0) pendingPrevTrack = true;
       else if (strcmp(act, "ended") == 0) pendingTrackEnded = true;
       else if (strcmp(act, "pos") == 0) {
-        char pv[16] = "", dv[16] = "";
-        if (httpd_query_key_value(q, "p", pv, sizeof(pv)) == ESP_OK) wifiReportedPosSec = atoi(pv);
+        char msv[16] = "", pv[16] = "", dv[16] = "";
+        if (httpd_query_key_value(q, "ms", msv, sizeof(msv)) == ESP_OK) {
+          wifiReportedPosMs = atoi(msv);
+        } else if (httpd_query_key_value(q, "p", pv, sizeof(pv)) == ESP_OK) {
+          wifiReportedPosMs = atoi(pv) * 1000;
+        }
         if (httpd_query_key_value(q, "d", dv, sizeof(dv)) == ESP_OK) wifiReportedDurSec = atoi(dv);
         pendingWifiSyncPos = true;
       }
@@ -966,10 +1137,12 @@ bool mp3ConsumeTrackChanged() {
 
 void mp3GetNowPlaying(char* titleBuf, size_t titleLen,
                       char* subBuf, size_t subLen,
-                      bool& isPlayingOut) {
+                      bool& isPlayingOut,
+                      char* lyricBuf, size_t lyricLen) {
   isPlayingOut = mp3IsPlaying();
   if (titleBuf && titleLen > 0) titleBuf[0] = '\0';
   if (subBuf && subLen > 0) subBuf[0] = '\0';
+  if (lyricBuf && lyricLen > 0) lyricBuf[0] = '\0';
   if (!mp3Mutex) return;
   xSemaphoreTake(mp3Mutex, portMAX_DELAY);
   const Mp3TrackInfo* tr = currentTrackPtr();
@@ -982,6 +1155,18 @@ void mp3GetNowPlaying(char* titleBuf, size_t titleLen,
       snprintf(subBuf, subLen, "%s  [%d/%d] %s",
                activeFolderLabel.c_str(), orderPos + 1, (int)playlist.size(),
                isUsingUsbDac() ? "USB" : "WiFi");
+    }
+    if (lyricBuf && lyricLen > 0 && !curLyrics.empty()) {
+      const char* ltxt = nullptr;
+      if (curLyricIdx >= 0 && curLyricIdx < (int)curLyrics.size() && !curLyrics[curLyricIdx].text.empty()) {
+        ltxt = curLyrics[curLyricIdx].text.c_str();
+      } else if (!curLyrics.empty() && !curLyrics[0].text.empty()) {
+        ltxt = curLyrics[0].text.c_str();
+      }
+      if (ltxt) {
+        strncpy(lyricBuf, ltxt, lyricLen - 1);
+        lyricBuf[lyricLen - 1] = '\0';
+      }
     }
   }
   xSemaphoreGive(mp3Mutex);
@@ -1006,8 +1191,14 @@ void mp3Loop(bool spiBusy) {
       if (!playing) {
         openCurrentTrackForPlayback(true);
       } else {
-        paused = !paused;
-        if (paused) usbDacFlush();
+        if (!paused) {
+          playBasePosMs = getPlaybackPosMs();
+          paused = true;
+          usbDacFlush();
+        } else {
+          playBaseTickMs = millis();
+          paused = false;
+        }
         trackChangedLock = true;
         gScreenDirty = true;
       }
@@ -1028,7 +1219,10 @@ void mp3Loop(bool spiBusy) {
   if (pendingWifiSyncPos) {
     pendingWifiSyncPos = false;
     if (!isUsingUsbDac()) {
-      decodedElapsedSec = (uint32_t)(wifiReportedPosSec > 0 ? wifiReportedPosSec : 0);
+      uint32_t ms = (uint32_t)(wifiReportedPosMs > 0 ? wifiReportedPosMs : 0);
+      playBasePosMs = ms;
+      playBaseTickMs = millis();
+      decodedElapsedSec = ms / 1000u;
       if (wifiReportedDurSec > 0) estimatedDurSec = (uint32_t)wifiReportedDurSec;
     }
   }
@@ -1078,13 +1272,45 @@ void mp3Loop(bool spiBusy) {
     }
   }
 
-  // 4) Periodic gentle progress-bar refresh on Player screen (every 5s while playing, no flicker)
-  if (gScreen == AppScreen::MP3_PLAYER && curView == Mp3View::PLAYER && mp3IsPlaying()) {
+  // 4) Synced LRC lyrics & gentle progress-bar differential partial update (no full flash!)
+  if (mp3IsPlaying()) {
     unsigned long now = millis();
-    if (now - lastUiTickMs >= 5000 && decodedElapsedSec != lastElapsedShown) {
+    uint32_t posMs = getPlaybackPosMs();
+    if (!isUsingUsbDac()) {
+      decodedElapsedSec = posMs / 1000u;
+    }
+
+    // Check if active LRC lyric line advanced
+    bool lyricAdvanced = false;
+    if (!curLyrics.empty()) {
+      int newIdx = -1;
+      for (int i = 0; i < (int)curLyrics.size(); i++) {
+        if (curLyrics[i].timeMs <= posMs) newIdx = i;
+        else break;
+      }
+      if (newIdx != curLyricIdx) {
+        xSemaphoreTake(mp3Mutex, portMAX_DELAY);
+        curLyricIdx = newIdx;
+        xSemaphoreGive(mp3Mutex);
+        lyricAdvanced = true;
+      }
+    }
+
+    if (lyricAdvanced && (lastLyricRefreshMs == 0 || now - lastLyricRefreshMs >= 900)) {
+      lastLyricRefreshMs = now;
       lastUiTickMs = now;
       lastElapsedShown = decodedElapsedSec;
-      gScreenDirty = true;
+      trackChangedLock = true;  // Updates ONLY lyric area on Lock Screen via FAST_REFRESH
+      if (gScreen == AppScreen::MP3_PLAYER && curView == Mp3View::PLAYER) {
+        gScreenDirty = true;    // Updates ONLY lyric area on iPod LCD via FAST_REFRESH
+      }
+    } else if (gScreen == AppScreen::MP3_PLAYER && curView == Mp3View::PLAYER) {
+      unsigned long tickInt = curLyrics.empty() ? 5000UL : 10000UL;
+      if (now - lastUiTickMs >= tickInt && decodedElapsedSec != lastElapsedShown) {
+        lastUiTickMs = now;
+        lastElapsedShown = decodedElapsedSec;
+        gScreenDirty = true;
+      }
     }
   }
 }
@@ -1324,8 +1550,9 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
   const int barH = 30;
   uiFillRect(r, G.lcdX + 3, G.lcdY + 3, G.lcdW - 6, barH, tc);
 
-  std::string titleSnap, artistSnap, folderSnap;
+  std::string titleSnap, artistSnap, folderSnap, curLyrSnap, nextLyrSnap;
   int idx = 0, total = 0;
+  bool hasLrc = false;
   xSemaphoreTake(mp3Mutex, portMAX_DELAY);
   const Mp3TrackInfo* tr = currentTrackPtr();
   if (tr) {
@@ -1335,21 +1562,32 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
   }
   total = (int)playlist.size();
   folderSnap = activeFolderLabel;
+  hasLrc = !curLyrics.empty();
+  if (hasLrc) {
+    if (curLyricIdx >= 0 && curLyricIdx < (int)curLyrics.size()) {
+      curLyrSnap = curLyrics[curLyricIdx].text;
+    }
+    int ni = curLyricIdx + 1;
+    if (ni >= 0 && ni < (int)curLyrics.size()) {
+      nextLyrSnap = curLyrics[ni].text;
+    }
+  }
   xSemaphoreGive(mp3Mutex);
 
   const char* stateTag = playing ? (paused ? "|| PAUSE" : "> PLAY") : "[] STOP";
   const char* outTag = isUsingUsbDac()
-                           ? "USB DAC"
+                           ? (hasLrc ? "LRC | USB" : "USB DAC")
                            : ((outPref == Mp3OutputPref::USB)
                                   ? "USB Wait"
-                                  : (wifiMgrIsConnected() ? "Wi-Fi" : "No Out"));
+                                  : (wifiMgrIsConnected() ? (hasLrc ? "LRC | Wi-Fi" : "Wi-Fi") : "No Out"));
   char leftHdr[36];
   snprintf(leftHdr, sizeof(leftHdr), "%s  %d/%d", stateTag, idx, total);
   uiText(r, FONT_SMALL, G.lcdX + 10, G.lcdY + 10, leftHdr, G.lcdW / 2, !tc, EpdFontFamily::BOLD);
   uiRightText(r, FONT_SMALL, G.lcdX + G.lcdW - 10, G.lcdY + 10, outTag, !tc, EpdFontFamily::BOLD, G.lcdW / 2 - 12);
 
-  // LCD Body: Track Title + Artist/Folder
-  const int bodyTop = G.lcdY + 3 + barH + 14;
+  // LCD Body: Track Title + Artist/Folder (+ Synced LRC Lyrics Area!)
+  const int bodyTop = G.lcdY + 3 + barH + 10;
+  const int badgeY = G.lcdY + G.lcdH - 76;
   if (titleSnap.empty()) {
     drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 26, G.lcdW - 16,
                      koreanFontLoaded() ? "MENU를 눌러 폴더/음원 선택" : "Tap MENU to pick MP3s",
@@ -1357,20 +1595,42 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
     drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 56, G.lcdW - 16,
                      usbDacIsConnected() ? usbDacStatusText() : mp3WifiUrl().c_str(),
                      tc, 1);
+  } else if (hasLrc) {
+    // Compact title + artist header so synced lyrics get a dedicated flicker-free region!
+    drawCenteredUtf8(r, G.lcdX + 10, bodyTop, G.lcdW - 20, titleSnap.c_str(), tc, 1);
+    std::string subLine = artistSnap;
+    if (!folderSnap.empty() && folderSnap != artistSnap) {
+      subLine += " (" + folderSnap + ")";
+    }
+    drawCenteredUtf8(r, G.lcdX + 10, bodyTop + 20, G.lcdW - 20, subLine.c_str(), tc, 1);
+    uiLine(r, G.lcdX + 12, bodyTop + 42, G.lcdX + G.lcdW - 12, bodyTop + 42, tc);
+
+    // Synced Lyrics Zone (only these pixels change on E-Ink differential FAST_REFRESH!)
+    const int lyrTop = bodyTop + 48;
+    const int pillH = 28;
+    uiFillRect(r, G.lcdX + 12, lyrTop, G.lcdW - 24, pillH, tc);
+    const char* activeLine = curLyrSnap.empty()
+                                 ? (koreanFontLoaded() ? "♪ 간주 중..." : "~ Intro ~")
+                                 : curLyrSnap.c_str();
+    drawCenteredUtf8(r, G.lcdX + 16, lyrTop + 6, G.lcdW - 32, activeLine, !tc, 1);
+
+    // Upcoming next lyric line cleanly below the active highlight bar
+    if (!nextLyrSnap.empty() && (lyrTop + pillH + 22 < badgeY)) {
+      drawCenteredUtf8(r, G.lcdX + 14, lyrTop + pillH + 8, G.lcdW - 28, nextLyrSnap.c_str(), tc, 1);
+    }
   } else {
     int titleScale = (measureUtf8Px(titleSnap.c_str()) * 2 <= G.lcdW - 24 && G.lcdH >= 220) ? 2 : 1;
     int titleH = 16 * titleScale;
-    drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 8, G.lcdW - 16, titleSnap.c_str(), tc, titleScale);
+    drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 12, G.lcdW - 16, titleSnap.c_str(), tc, titleScale);
 
     std::string subLine = artistSnap;
     if (!folderSnap.empty() && folderSnap != artistSnap) {
       subLine += "  (" + folderSnap + ")";
     }
-    drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 16 + titleH, G.lcdW - 16, subLine.c_str(), tc, 1);
+    drawCenteredUtf8(r, G.lcdX + 8, bodyTop + 20 + titleH, G.lcdW - 16, subLine.c_str(), tc, 1);
   }
 
   // Mode Badges inside LCD (Shuffle / Repeat / Volume)
-  const int badgeY = G.lcdY + G.lcdH - 76;
   const char* repStr = (repeatMode == Mp3Repeat::ONE) ? "REP:1"
                        : ((repeatMode == Mp3Repeat::ALL) ? "REP:ALL" : "REP:OFF");
   char badgeLine[80];
@@ -1492,8 +1752,14 @@ static void togglePlayPause() {
   if (!playing) {
     openCurrentTrackForPlayback(true);
   } else {
-    paused = !paused;
-    if (paused) usbDacFlush();
+    if (!paused) {
+      playBasePosMs = getPlaybackPosMs();
+      paused = true;
+      usbDacFlush();
+    } else {
+      playBaseTickMs = millis();
+      paused = false;
+    }
     trackChangedLock = true;
     gScreenDirty = true;
   }

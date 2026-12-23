@@ -118,7 +118,7 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
   <div class="row">
     <label><b>Destination:</b>
       <select id="dir" onchange="onDirChange()">
-        <option value="music">MP3 Music (/MUSIC/폴더명/*.mp3)</option>
+        <option value="music">MP3 + LRC Music (/MUSIC/폴더명/*.mp3, *.lrc)</option>
         <option value="updates">Firmware Update (/prodigy/updates/)</option>
         <option value="apps">SD Apps Sideload (/apps/)</option>
         <option value="photos">Screensaver Photo (/prodigy/photos/*.bmp)</option>
@@ -134,8 +134,8 @@ static const char OTA_WEB_HTML[] = R"HTML(<!DOCTYPE html>
     <div class="chips" id="folder_chips"></div>
   </div>
   <div class="drop" id="drop">
-    <span id="drop_lbl">여기를 클릭하거나 <b>.mp3 파일 여러 개 / 폴더째</b> 드래그&amp;드롭하세요</span>
-    <input type="file" id="file" multiple accept=".mp3,.MP3,.bin,.BIN,.bmp,.BMP" style="display:none">
+    <span id="drop_lbl">여기를 클릭하거나 <b>.mp3 / .lrc 파일 여러 개 또는 폴더째</b> 드래그&amp;드롭하세요</span>
+    <input type="file" id="file" multiple accept=".mp3,.MP3,.lrc,.LRC,.bin,.BIN,.bmp,.BMP" style="display:none">
   </div>
   <div id="chosen" class="meta">선택된 파일 없음</div>
   <div class="row" style="margin-top:10px">
@@ -201,9 +201,9 @@ function onDirChange(){
   const isM = (d === 'music');
   document.getElementById('music_opts').style.display = isM ? 'block' : 'none';
   document.getElementById('drop_lbl').innerHTML = isM
-    ? '여기를 클릭하거나 <b>.mp3 파일 여러 개 / 폴더째</b> 드래그&amp;드롭하세요'
+    ? '여기를 클릭하거나 <b>.mp3 / .lrc 파일 여러 개 또는 폴더째</b> 드래그&amp;드롭하세요'
     : '클릭하거나 <b>firmware.bin</b> (또는 Photos용 <b>.bmp</b>) 파일을 드롭하세요';
-  fin.accept = isM ? '.mp3,.MP3' : (d === 'photos' ? '.bmp,.BMP' : '.bin,.BIN');
+  fin.accept = isM ? '.mp3,.MP3,.lrc,.LRC' : (d === 'photos' ? '.bmp,.BMP' : '.bin,.BIN');
   fin.multiple = isM;
   queue = [];
   updateChosen();
@@ -232,7 +232,7 @@ function pickFiles(fileList, forcedSub){
   let autoFolder = '';
   for(const f of fileList){
     if(f.name.startsWith('.')) continue;
-    if(d === 'music' && !/\.mp3$/i.test(f.name)) continue;
+    if(d === 'music' && !/\.(mp3|lrc)$/i.test(f.name)) continue;
     let sub = forcedSub || '';
     if(!sub && f.webkitRelativePath){
       const parts = f.webkitRelativePath.split('/');
@@ -252,7 +252,7 @@ async function collectEntries(roots){
   async function walk(entry, rootFolder){
     if(entry.isFile){
       await new Promise(r => entry.file(f => {
-        if(!f.name.startsWith('.') && /\.mp3$/i.test(f.name)) res.push({file:f, sub:rootFolder});
+        if(!f.name.startsWith('.') && /\.(mp3|lrc)$/i.test(f.name)) res.push({file:f, sub:rootFolder});
         r();
       }, () => r()));
     } else if(entry.isDirectory){
@@ -681,9 +681,11 @@ static std::string sanitizeMusicName(const std::string& raw, bool isMp3File) {
   }
   if (clean.empty()) return isMp3File ? "track.mp3" : "";
   if (isMp3File) {
-    bool hasExt = (clean.size() >= 4) &&
+    bool hasMp3 = (clean.size() >= 4) &&
                   (strcasecmp(clean.c_str() + clean.size() - 4, ".mp3") == 0);
-    if (!hasExt) clean += ".mp3";
+    bool hasLrc = (clean.size() >= 4) &&
+                  (strcasecmp(clean.c_str() + clean.size() - 4, ".lrc") == 0);
+    if (!hasMp3 && !hasLrc) clean += ".mp3";
   }
   return clean;
 }
@@ -1081,10 +1083,10 @@ static void handleParsedHeaders(const std::string& headers, const char* extraBod
     std::string subArg = queryParam(query, "sub");
     bool isPhoto = (dirArg == "photos");
     bool isMusic = (dirArg == "music");
-    size_t minBytes = isMusic ? 256 : 1024;
+    size_t minBytes = isMusic ? 16 : 1024;
     size_t maxBytes = isMusic ? (32 * 1024 * 1024) : (8 * 1024 * 1024);
     if (contentLen < minBytes || contentLen > maxBytes) {
-      const char* msg = isMusic ? "{\"ok\":false,\"error\":\"Invalid MP3 size (256B..32MB)\"}"
+      const char* msg = isMusic ? "{\"ok\":false,\"error\":\"Invalid music/LRC size (16B..32MB)\"}"
                                 : "{\"ok\":false,\"error\":\"Invalid file size (1KB..8MB)\"}";
       sendHttpResponse(clientFd, 400, "Bad Request", "application/json", msg, strlen(msg));
       closeClientClean(false);

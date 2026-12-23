@@ -434,11 +434,11 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
   // Top minimal status strip
   char topL[64];
   if (sleepCover) {
-    snprintf(topL, sizeof(topL), "PRODIGY STICKY  |  SLEEP");
+    snprintf(topL, sizeof(topL), "PRODIGY  |  SLEEP");
   } else {
-    snprintf(topL, sizeof(topL), "PRODIGY STICKY  |  %s", snap.usbOn ? "USB DESK" : "BATTERY");
+    snprintf(topL, sizeof(topL), "PRODIGY  |  %s", snap.usbOn ? "USB DESK" : "BATTERY");
   }
-  uiText(r, FONT_SMALL, 18, 14, topL, sw - 180, tc, EpdFontFamily::BOLD);
+  uiText(r, FONT_SMALL, 18, 14, topL, sw - 210, tc, EpdFontFamily::BOLD);
 
   char topR[64];
   int bat = snap.batPct;
@@ -450,7 +450,7 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
              tailscaleIsConnected() ? "TS " : "",
              bat);
   }
-  uiRightText(r, FONT_SMALL, sw - 18, 14, topR, tc, EpdFontFamily::BOLD, 160);
+  uiRightText(r, FONT_SMALL, sw - 18, 14, topR, tc, EpdFontFamily::BOLD, 180);
   uiLine(r, 18, 38, sw - 18, 38, tc);
 
   // Giant Geometric Clock
@@ -479,25 +479,46 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
     envY += 32;
   }
 
-  // Live MP3 Now Playing Card (on lock screen; only this region updates when track changes!)
+  // Live MP3 Now Playing Card (on lock screen; only this region updates when track/lyric changes!)
   if (showMusic) {
+    bool hasLyric = (snap.musicLyric[0] != '\0');
     int cardX = 24;
     int cardW = sw - 48;
-    int npH = landscape ? 88 : 82;
+    int npH = landscape ? (hasLyric ? 96 : 88) : (hasLyric ? 104 : 82);
     int npY = landscape ? (sh - npH - 48)
-                        : (minimal ? (sh - npH - 54) : (sh - 154 - 52 - npH - 14));
-    if (npY < envY + 8) npY = envY + 8;
+                        : (minimal ? (sh - npH - 54) : (sh - 154 - 52 - npH - 12));
+    if (npY < envY + 6) npY = envY + 6;
     r.drawRect(cardX, npY, cardW, npH, tc);
     r.drawRect(cardX + 1, npY + 1, cardW - 2, npH - 2, tc);
     uiFillRect(r, cardX + 2, npY + 2, cardW - 4, 24, tc);
     uiText(r, FONT_SMALL, cardX + 10, npY + 6,
            snap.musicPlaying ? "NOW PLAYING  (MP3)" : "PAUSED  (MP3)",
-           cardW - 20, !tc, EpdFontFamily::BOLD);
-    uiText(r, FONT_UI, cardX + 12, npY + 32,
-           snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
-           cardW - 24, tc, EpdFontFamily::BOLD);
-    uiText(r, FONT_SMALL, cardX + 12, npY + 58,
-           snap.musicSub, cardW - 24, tc);
+           cardW / 2, !tc, EpdFontFamily::BOLD);
+    if (hasLyric) {
+      uiRightText(r, FONT_SMALL, cardX + cardW - 10, npY + 6,
+                  snap.musicSub, !tc, EpdFontFamily::REGULAR, cardW / 2 - 12);
+      uiText(r, FONT_SMALL, cardX + 12, npY + 32,
+             snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
+             cardW - 24, tc, EpdFontFamily::BOLD);
+      uiLine(r, cardX + 10, npY + 54, cardX + cardW - 10, npY + 54, tc);
+      // Synced LRC Lyric line (centered crisp 16px Korean/ASCII)
+      int lyY = npY + (npH - 54 - 16) / 2 + 54;
+      int tw = 0;
+      const char* lp = snap.musicLyric;
+      while (*lp) {
+        uint32_t cp = nextUtf8Codepoint(lp);
+        tw += (cp < 0x80) ? 8 : 16;
+      }
+      int lx = cardX + 12;
+      if (tw < cardW - 24) lx = cardX + (cardW - tw) / 2;
+      drawUtf8Mono(r, lx, lyY, snap.musicLyric, cardW - 24, tc);
+    } else {
+      uiText(r, FONT_UI, cardX + 12, npY + 32,
+             snap.musicTitle[0] ? snap.musicTitle : "Unknown Track",
+             cardW - 24, tc, EpdFontFamily::BOLD);
+      uiText(r, FONT_SMALL, cardX + 12, npY + 58,
+             snap.musicSub, cardW - 24, tc);
+    }
   }
 
   // Info Dashboard Card (Clock + Info style — local live sensors & battery)
@@ -586,7 +607,8 @@ void drawScreensaverScreen(GfxRenderer& r, HalGPIO& gpio, bool sleepCover,
   if (snap.musicActive) {
     mp3GetNowPlaying(snap.musicTitle, sizeof(snap.musicTitle),
                      snap.musicSub, sizeof(snap.musicSub),
-                     snap.musicPlaying);
+                     snap.musicPlaying,
+                     snap.musicLyric, sizeof(snap.musicLyric));
   }
 
   // Style 1: microSD Photo Frame (/prodigy/photos/*.bmp)

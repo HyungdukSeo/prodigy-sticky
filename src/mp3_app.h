@@ -15,7 +15,8 @@ bool mp3HasActiveTrack();
 bool mp3ConsumeTrackChanged();
 void mp3GetNowPlaying(char* titleBuf, size_t titleLen,
                       char* subBuf, size_t subLen,
-                      bool& isPlayingOut);
+                      bool& isPlayingOut,
+                      char* lyricBuf = nullptr, size_t lyricLen = 0);
 const char* mp3StatusShort();
 
 // Screen UI (iPod style + Folder Browser + Wi-Fi QR)
