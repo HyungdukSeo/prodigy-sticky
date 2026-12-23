@@ -1659,8 +1659,10 @@ static void drawPlayerView(GfxRenderer& r, HalGPIO& gpio) {
   uiRightText(r, FONT_SMALL, pbX + pbW, pbY + pbH + 5, tR, tc, EpdFontFamily::REGULAR, 60);
 
   // Subtle Output Status / Wi-Fi URL centered between timestamps
-  const char* midInfo = isUsingUsbDac() ? usbDacStatusText()
-                                        : (wifiMgrIsConnected() ? mp3WifiUrl().c_str() : usbDacStatusText());
+  std::string midInfoStr = isUsingUsbDac()
+                               ? std::string(usbDacStatusText())
+                               : (wifiMgrIsConnected() ? mp3WifiUrl() : std::string(usbDacStatusText()));
+  const char* midInfo = midInfoStr.c_str();
   int mw = r.getTextWidth(FONT_SMALL, midInfo);
   if (mw < pbW - 110) {
     uiText(r, FONT_SMALL, pbX + (pbW - mw) / 2, pbY + pbH + 5, midInfo, pbW - 110, tc);

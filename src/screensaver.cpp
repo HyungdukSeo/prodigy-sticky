@@ -492,7 +492,7 @@ void drawScreensaverFromSnapshot(GfxRenderer& r, const ScreensaverSnap& snap, bo
     r.drawRect(cardX + 1, npY + 1, cardW - 2, npH - 2, tc);
     uiFillRect(r, cardX + 2, npY + 2, cardW - 4, 24, tc);
     uiText(r, FONT_SMALL, cardX + 10, npY + 6,
-           snap.musicPlaying ? "NOW PLAYING  (MP3)" : "PAUSED  (MP3)",
+           snap.musicPlaying ? "NOW PLAYING" : "PAUSED",
            cardW / 2, !tc, EpdFontFamily::BOLD);
     if (hasLyric) {
       uiRightText(r, FONT_SMALL, cardX + cardW - 10, npY + 6,
